@@ -40,7 +40,28 @@ This project provides a daemon that reads sensor data from the WireView Pro II G
 
 - WireView Pro II GPU (USB VID: 0483, PID: 5740)
 
+## Build Dependencies
+
+Building from source requires the following packages:
+
+**Debian/Ubuntu:**
+```bash
+sudo apt-get install build-essential pkg-config libudev-dev
+```
+
+**Fedora:**
+```bash
+sudo dnf install gcc pkg-config libudev-devel
+```
+
+**Arch Linux:**
+```bash
+sudo pacman -S base-devel pkgconf systemd-libs
+```
+You also need Rust installed. See [rustup.rs](https://rustup.rs/) for installation instructions.
+
 ## Installation
+
 ```bash
 git clone <repository-url>
 cd wireview-pro-2-gpu
@@ -133,6 +154,7 @@ cat /run/wireview-pro-2-gpu/total/power         # "62.8 W"
 ```
 
 ### File structure
+
 ```
 /run/wireview-pro-2-gpu/
 ├── temperature/
@@ -201,6 +223,7 @@ cat /run/wireview-pro-2-gpu/total/power         # "62.8 W"
 | `total/voltage` | Input voltage |
 
 ## Service Management
+
 ```bash
 # Check status
 sudo systemctl status wireview-pro-2-gpu
@@ -213,6 +236,7 @@ sudo systemctl restart wireview-pro-2-gpu
 ```
 
 ## Uninstallation
+
 ```bash
 cd wireview-pro-2-gpu
 sudo make uninstall
@@ -247,7 +271,7 @@ Your contribution helps keep this project alive and actively maintained.
 
 **[Donation links here]**
 
-**PayPal:** [paypal.me/panayotovip](https://paypal.me/panayotovip)
+**PayPal:** [paypal.me](https://paypal.me/panayotovip)
 
 Any amount is greatly appreciated. Thank you for your support!
 
