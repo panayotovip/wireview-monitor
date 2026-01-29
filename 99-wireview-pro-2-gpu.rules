@@ -1,0 +1,3 @@
+# WireView Pro II GPU - auto start/stop daemon
+ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", TAG+="systemd", ENV{SYSTEMD_WANTS}="wireview-pro-2-gpu.service"
+ACTION=="remove", SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", RUN+="/usr/bin/systemctl stop wireview-pro-2-gpu.service"

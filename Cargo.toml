@@ -1,0 +1,21 @@
+[package]
+name = "wireview-pro-2-gpu"
+version = "0.1.0"
+edition = "2024"
+authors = ["Ivan Panayotov <panayotovip@duck.com>"]
+description = "Linux userspace driver for WireView Pro II GPU power monitoring device"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/YOUR_USERNAME/wireview-pro-2-gpu"
+
+[dependencies]
+serialport = "4.8"
+toml = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+signal-hook = "0.3"
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"
