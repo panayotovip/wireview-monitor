@@ -42,7 +42,17 @@ This project provides a daemon that reads sensor data from the WireView Pro II G
 
 ## Build Dependencies
 
-Building from source requires the following packages:
+Building from source requires Rust and system development packages.
+
+### 1. Install Rust
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source ~/.cargo/env
+```
+For more information, see [rustup.rs](https://rustup.rs/).
+
+### 2. Install system packages
 
 **Debian/Ubuntu:**
 ```bash
@@ -58,12 +68,11 @@ sudo dnf install gcc pkg-config libudev-devel
 ```bash
 sudo pacman -S base-devel pkgconf systemd-libs
 ```
-You also need Rust installed. See [rustup.rs](https://rustup.rs/) for installation instructions.
 
 ## Installation
 
 ```bash
-git clone <repository-url>
+git clone 
 cd wireview-pro-2-gpu
 make
 sudo make install
