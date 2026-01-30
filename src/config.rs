@@ -8,7 +8,7 @@ use std::path::Path;
 const DEFAULT_CONFIG_PATH: &str = "/etc/wireview-pro-2-gpu.conf";
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+
 pub struct Config {
     #[serde(default = "default_update_interval")]
     pub update_interval: u64,

@@ -1,6 +1,6 @@
 [package]
 name = "wireview-pro-2-gpu"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Ivan Panayotov <panayotovip@duck.com>"]
 description = "Linux userspace driver for WireView Pro II GPU power monitoring device"
@@ -15,6 +15,7 @@ log = "0.4"
 fern = "0.7"
 chrono = "0.4"
 signal-hook = "0.3"
+term_size = "0.3"
 
 [profile.release]
 strip = true
