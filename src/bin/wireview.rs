@@ -13,7 +13,7 @@ const RUNTIME_DIR: &str = "/run/wireview-pro-2-gpu";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ============================================================================
-// Configuration - чете/пише ~/.config/wireview-cli.conf
+// Configuration - чете/пише ~/.config/wireview/config.conf
 // ============================================================================
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -50,7 +50,7 @@ impl Default for CliConfig {
 impl CliConfig {
     fn config_path() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        PathBuf::from(home).join(".config").join("wireview-cli.conf")
+        PathBuf::from(home).join(".config").join("wireview").join("config.conf")
     }
 
     fn load() -> Self {
@@ -76,7 +76,7 @@ impl CliConfig {
         }
 
         let content = format!(
-            "# wireview-cli configuration\n\n\
+            "# wireview configuration\n\n\
              # Refresh interval in seconds for live mode\n\
              interval = {}\n\n\
              # History duration in seconds (for graphs)\n\
@@ -348,9 +348,9 @@ fn live_mode(config: &CliConfig) {
 // ============================================================================
 
 fn print_help() {
-    println!("wireview-cli - WireView Pro II GPU Monitor CLI");
+    println!("wireview - WireView Pro II GPU Monitor CLI");
     println!();
-    println!("Usage: wireview-cli [OPTIONS]");
+    println!("Usage: wireview [OPTIONS]");
     println!();
     println!("Options:");
     println!("  --live, -l             Live monitoring mode");
@@ -359,15 +359,15 @@ fn print_help() {
     println!("  --version, -v          Show version");
     println!();
     println!("Examples:");
-    println!("  wireview-cli              Show current values once");
-    println!("  wireview-cli --live       Live mode with interval from config");
-    println!("  wireview-cli --live -n 1  Live mode with 1 second interval");
+    println!("  wireview              Show current values once");
+    println!("  wireview --live       Live mode with interval from config");
+    println!("  wireview --live -n 1  Live mode with 1 second interval");
     println!();
-    println!("Config file: ~/.config/wireview-cli.conf");
+    println!("Config file: ~/.config/wireview/config.conf");
 }
 
 fn print_version() {
-    println!("wireview-cli {}", VERSION);
+    println!("wireview {}", VERSION);
 }
 
 fn parse_args() -> (bool, Option<f64>) {
