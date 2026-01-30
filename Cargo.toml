@@ -1,3 +1,4 @@
+cat > Cargo.toml << 'EOF'
 [package]
 name = "wireview-pro-2-gpu"
 version = "0.1.0"
@@ -12,10 +13,12 @@ serialport = "4.8"
 toml = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
-env_logger = "0.11"
+fern = "0.7"
+chrono = "0.4"
 signal-hook = "0.3"
 
 [profile.release]
 strip = true
 lto = true
 opt-level = "z"
+EOF
