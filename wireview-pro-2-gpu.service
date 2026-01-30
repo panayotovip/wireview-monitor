@@ -8,12 +8,11 @@ ExecStart=/usr/local/bin/wireview-pro-2-gpu
 Restart=on-failure
 RestartSec=5
 
-# Security hardening
-NoNewPrivileges=yes
+# Security
+NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=yes
+RuntimeDirectory=wireview-pro-2-gpu
 ReadWritePaths=/run/wireview-pro-2-gpu
-PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
