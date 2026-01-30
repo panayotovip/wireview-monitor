@@ -90,7 +90,7 @@ impl Writer {
     }
 
     fn format_voltage(&self, volts: f64) -> String {
-        format!("{:.3} V", volts)
+        format!("{:.prec$} V", volts, prec = self.decimal_places as usize)
     }
 
     fn format_current(&self, amps: f64) -> String {
