@@ -1,11 +1,15 @@
 [package]
-name = "wireview-pro-2-gpu"
-version = "0.1.1"
+name = "wireview-monitor"
+version = "0.1.2"
 edition = "2024"
 authors = ["Ivan Panayotov <panayotovip@duck.com>"]
 description = "Linux userspace driver for WireView Pro II GPU power monitoring device"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/YOUR_USERNAME/wireview-pro-2-gpu"
+repository = "https://github.com/YOUR_USERNAME/wireview-monitor"
+
+[[bin]]
+name = "wireview-daemon"
+path = "src/main.rs"
 
 [dependencies]
 serialport = "4.8"

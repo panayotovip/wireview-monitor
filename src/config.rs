@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/wireview-pro-2-gpu.conf";
+const DEFAULT_CONFIG_PATH: &str = "/etc/wireview-monitor.conf";
 
 #[derive(Debug, Deserialize)]
 
@@ -38,7 +38,7 @@ pub struct Config {
 fn default_update_interval() -> u64 { 500 }
 fn default_temperature_unit() -> String { "C".to_string() }
 fn default_decimal_places() -> u8 { 1 }
-fn default_runtime_dir() -> String { "/run/wireview-pro-2-gpu".to_string() }
+fn default_runtime_dir() -> String { "/run/wireview-monitor".to_string() }
 fn default_device() -> String { "auto".to_string() }
 fn default_log_level() -> String { "error".to_string() }
 fn default_user_log_file_level() -> String { "debug".to_string() }

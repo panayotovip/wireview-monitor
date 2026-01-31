@@ -76,7 +76,7 @@ fn main() {
         eprintln!("Failed to initialize logging: {}", e);
     }
 
-    log::info!("wireview-pro-2-gpu daemon starting");
+    log::info!("wireview-daemon starting");
     log::debug!("Config: {:?}", config);
 
     // Signal handling за graceful shutdown

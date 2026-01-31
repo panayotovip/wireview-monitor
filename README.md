@@ -1,4 +1,4 @@
-# wireview-pro-2-gpu
+# wireview-monitor
 
 Linux userspace driver for WireView Pro II GPU power monitoring device.
 
@@ -24,7 +24,7 @@ Linux userspace driver for WireView Pro II GPU power monitoring device.
 
 ## Description
 
-This project provides a daemon that reads sensor data from the WireView Pro II GPU power monitor and exposes it to the system via files in `/run/wireview-pro-2-gpu/`. Any application can read these files to access real-time power, voltage, current, and temperature data.
+This project provides a daemon that reads sensor data from the WireView Pro II GPU power monitor and exposes it to the system via files in `/run/wireview-monitor/`. Any application can read these files to access real-time power, voltage, current, and temperature data.
 
 ## Features
 
@@ -72,15 +72,15 @@ sudo pacman -S base-devel pkgconf systemd-libs
 ## Installation
 
 ```bash
-git clone 
-cd wireview-pro-2-gpu
+git clone https://github.com/YOUR_USERNAME/wireview-monitor
+cd wireview-monitor
 make
 sudo make install
 ```
 
 ## Configuration
 
-Configuration file: `/etc/wireview-pro-2-gpu.conf`
+Configuration file: `/etc/wireview-monitor.conf`
 ```ini
 # Update interval in milliseconds
 update_interval = 500
@@ -96,7 +96,7 @@ temperature_unit = C
 decimal_places = 1
 
 # Runtime directory path (RAM)
-runtime_dir = /run/wireview-pro-2-gpu
+runtime_dir = /run/wireview-monitor
 
 # Device: auto or specific path (e.g., /dev/ttyACM0)
 device = auto
@@ -113,59 +113,59 @@ user_log_file_level = debug
 
 After changing configuration, restart the service:
 ```bash
-sudo systemctl restart wireview-pro-2-gpu
+sudo systemctl restart wireview-daemon
 ```
 
 ## Usage
 
-Once installed, sensor data is available in `/run/wireview-pro-2-gpu/`:
+Once installed, sensor data is available in `/run/wireview-monitor/`:
 ```bash
 # Temperature sensors
-cat /run/wireview-pro-2-gpu/temperature/in      # "32.5 °C"
-cat /run/wireview-pro-2-gpu/temperature/out     # "28.3 °C"
-cat /run/wireview-pro-2-gpu/temperature/ts1     # "26.9 °C"
-cat /run/wireview-pro-2-gpu/temperature/ts2     # "34.2 °C"
+cat /run/wireview-monitor/temperature/in      # "32.5 °C"
+cat /run/wireview-monitor/temperature/out     # "28.3 °C"
+cat /run/wireview-monitor/temperature/ts1     # "26.9 °C"
+cat /run/wireview-monitor/temperature/ts2     # "34.2 °C"
 
 # Pin 1
-cat /run/wireview-pro-2-gpu/pin1/voltage        # "12.1 V"
-cat /run/wireview-pro-2-gpu/pin1/current        # "0.9 A"
-cat /run/wireview-pro-2-gpu/pin1/power          # "10.3 W"
+cat /run/wireview-monitor/pin1/voltage        # "12.1 V"
+cat /run/wireview-monitor/pin1/current        # "0.9 A"
+cat /run/wireview-monitor/pin1/power          # "10.3 W"
 
 # Pin 2
-cat /run/wireview-pro-2-gpu/pin2/voltage        # "11.8 V"
-cat /run/wireview-pro-2-gpu/pin2/current        # "0.8 A"
-cat /run/wireview-pro-2-gpu/pin2/power          # "10.1 W"
+cat /run/wireview-monitor/pin2/voltage        # "11.8 V"
+cat /run/wireview-monitor/pin2/current        # "0.8 A"
+cat /run/wireview-monitor/pin2/power          # "10.1 W"
 
 # Pin 3
-cat /run/wireview-pro-2-gpu/pin3/voltage        # "12.5 V"
-cat /run/wireview-pro-2-gpu/pin3/current        # "0.9 A"
-cat /run/wireview-pro-2-gpu/pin3/power          # "10.5 W"
+cat /run/wireview-monitor/pin3/voltage        # "12.5 V"
+cat /run/wireview-monitor/pin3/current        # "0.9 A"
+cat /run/wireview-monitor/pin3/power          # "10.5 W"
 
 # Pin 4
-cat /run/wireview-pro-2-gpu/pin4/voltage        # "11.4 V"
-cat /run/wireview-pro-2-gpu/pin4/current        # "0.8 A"
-cat /run/wireview-pro-2-gpu/pin4/power          # "9.8 W"
+cat /run/wireview-monitor/pin4/voltage        # "11.4 V"
+cat /run/wireview-monitor/pin4/current        # "0.8 A"
+cat /run/wireview-monitor/pin4/power          # "9.8 W"
 
 # Pin 5
-cat /run/wireview-pro-2-gpu/pin5/voltage        # "12.2 V"
-cat /run/wireview-pro-2-gpu/pin5/current        # "0.9 A"
-cat /run/wireview-pro-2-gpu/pin5/power          # "10.4 W"
+cat /run/wireview-monitor/pin5/voltage        # "12.2 V"
+cat /run/wireview-monitor/pin5/current        # "0.9 A"
+cat /run/wireview-monitor/pin5/power          # "10.4 W"
 
 # Pin 6
-cat /run/wireview-pro-2-gpu/pin6/voltage        # "11.6 V"
-cat /run/wireview-pro-2-gpu/pin6/current        # "0.9 A"
-cat /run/wireview-pro-2-gpu/pin6/power          # "10.7 W"
+cat /run/wireview-monitor/pin6/voltage        # "11.6 V"
+cat /run/wireview-monitor/pin6/current        # "0.9 A"
+cat /run/wireview-monitor/pin6/power          # "10.7 W"
 
 # Totals
-cat /run/wireview-pro-2-gpu/total/voltage       # "11.6 V"
-cat /run/wireview-pro-2-gpu/total/current       # "5.2 A"
-cat /run/wireview-pro-2-gpu/total/power         # "62.8 W"
+cat /run/wireview-monitor/total/voltage       # "11.6 V"
+cat /run/wireview-monitor/total/current       # "5.2 A"
+cat /run/wireview-monitor/total/power         # "62.8 W"
 ```
 
 ### File structure
 
 ```
-/run/wireview-pro-2-gpu/
+/run/wireview-monitor/
 ├── temperature/
 │   ├── in
 │   ├── out
@@ -235,19 +235,19 @@ cat /run/wireview-pro-2-gpu/total/power         # "62.8 W"
 
 ```bash
 # Check status
-sudo systemctl status wireview-pro-2-gpu
+sudo systemctl status wireview-daemon
 
 # View logs
-journalctl -u wireview-pro-2-gpu
+journalctl -u wireview-daemon
 
 # Restart service
-sudo systemctl restart wireview-pro-2-gpu
+sudo systemctl restart wireview-daemon
 ```
 
 ## Uninstallation
 
 ```bash
-cd wireview-pro-2-gpu
+cd wireview-monitor
 sudo make uninstall
 ```
 
@@ -256,7 +256,7 @@ This removes the binary, systemd service, and udev rules, but preserves the conf
 To completely remove all files including configuration:
 ```bash
 sudo make uninstall
-sudo rm /etc/wireview-pro-2-gpu.conf
+sudo rm /etc/wireview-monitor.conf
 ```
 
 ## License
