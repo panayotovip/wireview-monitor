@@ -20,6 +20,7 @@ fern = "0.7"
 chrono = "0.4"
 signal-hook = "0.3"
 term_size = "0.3"
+unicode-width = "0.1"
 
 [profile.release]
 strip = true

@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor.conf";
 const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
@@ -163,9 +164,33 @@ fn pad_left(value: &str, width: usize) -> String {
     format!("{:>width$}", value, width = width)
 }
 
-fn pad_right(value: &str, width: usize) -> String {
-    format!("{:<width$}", value, width = width)
+fn visual_width(value: &str) -> usize {
+    UnicodeWidthStr::width(value)
 }
+
+fn trim_to_visual_width(value: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut width = 0;
+    for ch in value.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + ch_width > max_width {
+            break;
+        }
+        result.push(ch);
+        width += ch_width;
+    }
+    result
+}
+
+fn pad_right_visual(value: &str, width: usize) -> String {
+    let trimmed = trim_to_visual_width(value, width);
+    let pad = width.saturating_sub(visual_width(&trimmed));
+    format!("{}{}", trimmed, " ".repeat(pad))
+}
+
 
 fn pad_cell_right(value: &str, width: usize) -> String {
     if width == 0 {
@@ -624,11 +649,6 @@ fn live_mode(
         let power_alarm_triggered = data.total_power >= config.alarm_power;
         let diff_alarm_triggered = current_diff >= config.alarm_current_diff;
 
-        let col_temp = 39;
-        let col_temp_alarm = 33;
-        let col_power = 26;
-        let col_diff = 33;
-
         let invert = |text: String, active: bool| -> String {
             if active {
                 format!("\x1b[7m{}\x1b[0m", text)
@@ -637,122 +657,446 @@ fn live_mode(
             }
         };
 
-        let make_cell = |content: &str, width: usize, active: bool| -> String {
-            invert(pad_right(content, width), active)
+        let render_cell = |content: &str, width: usize, active: bool| -> String {
+            if width == 0 {
+                return String::new();
+            }
+            if width <= 4 {
+                return invert(pad_right_visual(content, width), active);
+            }
+            let inner_width = width.saturating_sub(4);
+            let inner = pad_right_visual(content, inner_width);
+            invert(format!("  {}  ", inner), active)
         };
 
-        emit(format!(
-            "┌{}┬{}┬{}┬{}┐",
-            "─".repeat(col_temp),
-            "─".repeat(col_temp_alarm),
-            "─".repeat(col_power),
-            "─".repeat(col_diff)
-        ));
+        let label_value_line = |label: &str, value: &str, inner_width: usize| -> String {
+            let label_width = visual_width(label);
+            if inner_width <= label_width + 1 {
+                return trim_to_visual_width(&format!("{} {}", label, value), inner_width);
+            }
+            let available_value = inner_width.saturating_sub(label_width + 1);
+            let value_trimmed = trim_to_visual_width(value, available_value);
+            let value_width = visual_width(&value_trimmed);
+            let gap = inner_width.saturating_sub(label_width + value_width);
+            format!("{}{}{}", label, " ".repeat(gap), value_trimmed)
+        };
 
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell("", col_temp, false),
-            make_cell("", col_temp_alarm, temp_alarm_triggered),
-            make_cell("", col_power, power_alarm_triggered),
-            make_cell("", col_diff, diff_alarm_triggered)
-        ));
+        let label_value_line_min_gap = |label: &str, value: &str, inner_width: usize, min_gap: usize| -> String {
+            let label_width = visual_width(label);
+            if inner_width <= label_width + 1 {
+                return trim_to_visual_width(&format!("{} {}", label, value), inner_width);
+            }
+            let available_value = inner_width.saturating_sub(label_width + min_gap);
+            if available_value == 0 {
+                return trim_to_visual_width(label, inner_width);
+            }
+            let value_trimmed = trim_to_visual_width(value, available_value);
+            let value_width = visual_width(&value_trimmed);
+            let gap = inner_width.saturating_sub(label_width + value_width);
+            format!("{}{}{}", label, " ".repeat(gap), value_trimmed)
+        };
 
-        let header_temp = " Temperatures:";
-        let header_temp_alarm = format!(
-            " Temperature Limit: {}",
-            pad_left(&format_value(temp_alarm_value, &data.temp_unit, decimal_places), 10)
-        );
-        let header_power = " Power Limit";
-        let header_diff = format!(" MAX Difference   (Pin{} ↔ Pin{})", min_pin, max_pin);
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell(header_temp, col_temp, false),
-            make_cell(&header_temp_alarm, col_temp_alarm, temp_alarm_triggered),
-            make_cell(header_power, col_power, power_alarm_triggered),
-            make_cell(&header_diff, col_diff, diff_alarm_triggered)
-        ));
+        let sensor_pair_line = |label1: &str, value1: &str, label2: &str, value2: &str, inner_width: usize, min_gap: usize| -> String {
+            let label1_width = visual_width(label1);
+            let label2_width = visual_width(label2);
+            let base_width = label1_width + label2_width + 2;
+            if inner_width <= base_width + min_gap {
+                return trim_to_visual_width(&format!("{} {} {} {}", label1, value1, label2, value2), inner_width);
+            }
+            let available = inner_width.saturating_sub(base_width + min_gap);
+            let value1_width = visual_width(value1);
+            let value2_width = visual_width(value2);
+            let total_value_width = value1_width + value2_width;
+            let mut value1_max = if total_value_width == 0 { 0 } else { (available * value1_width) / total_value_width };
+            let mut value2_max = available.saturating_sub(value1_max);
+            if value1_max == 0 && available > 0 { value1_max = 1; value2_max = available.saturating_sub(1); }
+            if value2_max == 0 && available > 0 { value2_max = 1; value1_max = available.saturating_sub(1); }
+            let value1_trimmed = trim_to_visual_width(value1, value1_max);
+            let value2_trimmed = trim_to_visual_width(value2, value2_max);
+            let left = format!("{} {}", label1, value1_trimmed);
+            let right = format!("{} {}", label2, value2_trimmed);
+            let left_width = visual_width(&left);
+            let right_width = visual_width(&right);
+            if inner_width <= left_width + right_width {
+                return trim_to_visual_width(&format!("{} {}", left, right), inner_width);
+            }
+            let gap = inner_width.saturating_sub(left_width + right_width).max(min_gap);
+            format!("{}{}{}", left, " ".repeat(gap), right)
+        };
 
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell("", col_temp, false),
-            make_cell("", col_temp_alarm, temp_alarm_triggered),
-            make_cell("", col_power, power_alarm_triggered),
-            make_cell("", col_diff, diff_alarm_triggered)
-        ));
+        let temp_label_left_width = visual_width("T-Out:").max(visual_width("T-In:"));
+        let temp_label_right_width = visual_width("TS2:").max(visual_width("TS1:"));
+        let temp_in_value = format_value(data.temp_in, &data.temp_unit, decimal_places);
+        let temp_out_value = format_value(data.temp_out, &data.temp_unit, decimal_places);
+        let temp_ts1_value = format_value(data.temp_ts1, &data.temp_unit, decimal_places);
+        let temp_ts2_value = format_value(data.temp_ts2, &data.temp_unit, decimal_places);
+        let temp_limit_value = format_value(temp_alarm_value, &data.temp_unit, decimal_places);
+        let max_temp_value_str = format_value(max_temp_value, &data.temp_unit, decimal_places);
+        let power_threshold_value = format_value(config.alarm_power, "W", decimal_places);
+        let diff_threshold_value = format_value(config.alarm_current_diff, "A", decimal_places);
+        let power_current_value = format_value(data.total_power, "W", decimal_places);
+        let diff_current_value = format_value(current_diff, "A", decimal_places);
 
-        let temp_line_1 = format!(
-            " T-In: {}    TS1: {}",
-            pad_left(&format_value(data.temp_in, &data.temp_unit, decimal_places), 9),
-            pad_left(&format_value(data.temp_ts1, &data.temp_unit, decimal_places), 9)
-        );
-        let temp_alarm_line_1 = format!(
-            " Sensor: {}",
-            pad_left(max_temp_sensor, 20)
-        );
-        let power_line_1 = format!(
-            " Threshold: {}",
-            pad_left(&format_value(config.alarm_power, "W", decimal_places), 10)
-        );
-        let diff_line_1 = format!(
-            " Threshold: {}",
-            pad_left(&format_value(config.alarm_current_diff, "A", decimal_places), 10)
-        );
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell(&temp_line_1, col_temp, false),
-            make_cell(&temp_alarm_line_1, col_temp_alarm, temp_alarm_triggered),
-            make_cell(&power_line_1, col_power, power_alarm_triggered),
-            make_cell(&diff_line_1, col_diff, diff_alarm_triggered)
-        ));
+        let header_temp = "Temperatures:";
+        let header_power = "Power Limit";
+        let diff_label = "MAX Difference";
+        let diff_value = format!("(Pin{} ↔ Pin{})", min_pin, max_pin);
 
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell("", col_temp, false),
-            make_cell("", col_temp_alarm, temp_alarm_triggered),
-            make_cell("", col_power, power_alarm_triggered),
-            make_cell("", col_diff, diff_alarm_triggered)
-        ));
+        let min_col_temp = 39;
+        let min_col_temp_alarm = 33;
+        let min_col_power = 26;
+        let min_col_diff = 33;
+        let min_total = min_col_temp + min_col_temp_alarm + min_col_power + min_col_diff;
+        let inner_width_full = term_width.saturating_sub(5);
 
-        let temp_line_2 = format!(
-            " T-Out: {}    TS2: {}",
-            pad_left(&format_value(data.temp_out, &data.temp_unit, decimal_places), 9),
-            pad_left(&format_value(data.temp_ts2, &data.temp_unit, decimal_places), 9)
-        );
-        let temp_alarm_line_2 = format!(
-            " MAX Temperature: {}",
-            pad_left(&format_value(max_temp_value, &data.temp_unit, decimal_places), 9)
-        );
-        let power_line_2 = format!(
-            " Current: {}",
-            pad_left(&format_value(data.total_power, "W", decimal_places), 10)
-        );
-        let diff_line_2 = format!(
-            " Current: {}",
-            pad_left(&format_value(current_diff, "A", decimal_places), 10)
-        );
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell(&temp_line_2, col_temp, false),
-            make_cell(&temp_alarm_line_2, col_temp_alarm, temp_alarm_triggered),
-            make_cell(&power_line_2, col_power, power_alarm_triggered),
-            make_cell(&diff_line_2, col_diff, diff_alarm_triggered)
-        ));
+        if inner_width_full >= min_total {
+            let mut col_temp = min_col_temp;
+            let mut col_temp_alarm = min_col_temp_alarm;
+            let mut col_power = min_col_power;
+            let mut col_diff = min_col_diff;
+            let extra = inner_width_full - min_total;
+            let cols = [&mut col_temp, &mut col_temp_alarm, &mut col_power, &mut col_diff];
+            for i in 0..extra {
+                *cols[i % cols.len()] += 1;
+            }
 
-        emit(format!(
-            "│{}│{}│{}│{}│",
-            make_cell("", col_temp, false),
-            make_cell("", col_temp_alarm, temp_alarm_triggered),
-            make_cell("", col_power, power_alarm_triggered),
-            make_cell("", col_diff, diff_alarm_triggered)
-        ));
+            let temp_inner = col_temp.saturating_sub(4);
+            let temp_alarm_inner = col_temp_alarm.saturating_sub(4);
+            let power_inner = col_power.saturating_sub(4);
+            let diff_inner = col_diff.saturating_sub(4);
 
-        emit(format!(
-            "└{}┴{}┴{}┴{}┘",
-            "─".repeat(col_temp),
-            "─".repeat(col_temp_alarm),
-            "─".repeat(col_power),
-            "─".repeat(col_diff)
-        ));
+            let temp_label_left_in = pad_right_visual("T-In:", temp_label_left_width);
+            let temp_label_left_out = pad_right_visual("T-Out:", temp_label_left_width);
+            let temp_label_right_ts1 = pad_right_visual("TS1:", temp_label_right_width);
+            let temp_label_right_ts2 = pad_right_visual("TS2:", temp_label_right_width);
+
+            let header_temp_alarm = label_value_line("Temperature Limit:", &temp_limit_value, temp_alarm_inner);
+            let header_diff = label_value_line_min_gap(diff_label, &diff_value, diff_inner, 3);
+            let temp_line_1 = sensor_pair_line(
+                &temp_label_left_in,
+                &temp_in_value,
+                &temp_label_right_ts1,
+                &temp_ts1_value,
+                temp_inner,
+                3,
+            );
+            let temp_alarm_line_1 = label_value_line("Sensor:", max_temp_sensor, temp_alarm_inner);
+            let power_line_1 = label_value_line("Threshold:", &power_threshold_value, power_inner);
+            let diff_line_1 = label_value_line("Threshold:", &diff_threshold_value, diff_inner);
+
+            let temp_line_2 = sensor_pair_line(
+                &temp_label_left_out,
+                &temp_out_value,
+                &temp_label_right_ts2,
+                &temp_ts2_value,
+                temp_inner,
+                3,
+            );
+            let temp_alarm_line_2 = label_value_line("MAX Temperature:", &max_temp_value_str, temp_alarm_inner);
+            let power_line_2 = label_value_line("Current:", &power_current_value, power_inner);
+            let diff_line_2 = label_value_line("Current:", &diff_current_value, diff_inner);
+
+            emit(format!(
+                "┌{}┬{}┬{}┬{}┐",
+                "─".repeat(col_temp),
+                "─".repeat(col_temp_alarm),
+                "─".repeat(col_power),
+                "─".repeat(col_diff)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell("", col_temp, false),
+                render_cell("", col_temp_alarm, temp_alarm_triggered),
+                render_cell("", col_power, power_alarm_triggered),
+                render_cell("", col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell(header_temp, col_temp, false),
+                render_cell(&header_temp_alarm, col_temp_alarm, temp_alarm_triggered),
+                render_cell(header_power, col_power, power_alarm_triggered),
+                render_cell(&header_diff, col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell("", col_temp, false),
+                render_cell("", col_temp_alarm, temp_alarm_triggered),
+                render_cell("", col_power, power_alarm_triggered),
+                render_cell("", col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell(&temp_line_1, col_temp, false),
+                render_cell(&temp_alarm_line_1, col_temp_alarm, temp_alarm_triggered),
+                render_cell(&power_line_1, col_power, power_alarm_triggered),
+                render_cell(&diff_line_1, col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell("", col_temp, false),
+                render_cell("", col_temp_alarm, temp_alarm_triggered),
+                render_cell("", col_power, power_alarm_triggered),
+                render_cell("", col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell(&temp_line_2, col_temp, false),
+                render_cell(&temp_alarm_line_2, col_temp_alarm, temp_alarm_triggered),
+                render_cell(&power_line_2, col_power, power_alarm_triggered),
+                render_cell(&diff_line_2, col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "│{}│{}│{}│{}│",
+                render_cell("", col_temp, false),
+                render_cell("", col_temp_alarm, temp_alarm_triggered),
+                render_cell("", col_power, power_alarm_triggered),
+                render_cell("", col_diff, diff_alarm_triggered)
+            ));
+
+            emit(format!(
+                "└{}┴{}┴{}┴{}┘",
+                "─".repeat(col_temp),
+                "─".repeat(col_temp_alarm),
+                "─".repeat(col_power),
+                "─".repeat(col_diff)
+            ));
+        } else {
+            let col_temp_full = term_width.saturating_sub(2);
+            let temp_inner = col_temp_full.saturating_sub(4);
+            let temp_label_left_in = pad_right_visual("T-In:", temp_label_left_width);
+            let temp_label_left_out = pad_right_visual("T-Out:", temp_label_left_width);
+            let temp_label_right_ts1 = pad_right_visual("TS1:", temp_label_right_width);
+            let temp_label_right_ts2 = pad_right_visual("TS2:", temp_label_right_width);
+            let temp_line_1 = sensor_pair_line(
+                &temp_label_left_in,
+                &temp_in_value,
+                &temp_label_right_ts1,
+                &temp_ts1_value,
+                temp_inner,
+                3,
+            );
+            let temp_line_2 = sensor_pair_line(
+                &temp_label_left_out,
+                &temp_out_value,
+                &temp_label_right_ts2,
+                &temp_ts2_value,
+                temp_inner,
+                3,
+            );
+
+            emit(format!(
+                "┌{}┐",
+                "─".repeat(col_temp_full)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell("", col_temp_full, false)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell(header_temp, col_temp_full, false)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell("", col_temp_full, false)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell(&temp_line_1, col_temp_full, false)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell("", col_temp_full, false)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell(&temp_line_2, col_temp_full, false)
+            ));
+            emit(format!(
+                "│{}│",
+                render_cell("", col_temp_full, false)
+            ));
+            emit(format!(
+                "└{}┘",
+                "─".repeat(col_temp_full)
+            ));
+
+            let min_alarm_total = min_col_temp_alarm + min_col_power + min_col_diff;
+            let inner_alarm_width = term_width.saturating_sub(4);
+
+            if inner_alarm_width >= min_alarm_total {
+                let mut col_temp_alarm = min_col_temp_alarm;
+                let mut col_power = min_col_power;
+                let mut col_diff = min_col_diff;
+                let extra = inner_alarm_width - min_alarm_total;
+                let cols = [&mut col_temp_alarm, &mut col_power, &mut col_diff];
+                for i in 0..extra {
+                    *cols[i % cols.len()] += 1;
+                }
+
+                let temp_alarm_inner = col_temp_alarm.saturating_sub(4);
+                let power_inner = col_power.saturating_sub(4);
+                let diff_inner = col_diff.saturating_sub(4);
+                let header_temp_alarm = label_value_line("Temperature Limit:", &temp_limit_value, temp_alarm_inner);
+                let header_diff = label_value_line_min_gap(diff_label, &diff_value, diff_inner, 3);
+                let temp_alarm_line_1 = label_value_line("Sensor:", max_temp_sensor, temp_alarm_inner);
+                let temp_alarm_line_2 = label_value_line("MAX Temperature:", &max_temp_value_str, temp_alarm_inner);
+                let power_line_1 = label_value_line("Threshold:", &power_threshold_value, power_inner);
+                let power_line_2 = label_value_line("Current:", &power_current_value, power_inner);
+                let diff_line_1 = label_value_line("Threshold:", &diff_threshold_value, diff_inner);
+                let diff_line_2 = label_value_line("Current:", &diff_current_value, diff_inner);
+
+                emit(format!(
+                    "┌{}┬{}┬{}┐",
+                    "─".repeat(col_temp_alarm),
+                    "─".repeat(col_power),
+                    "─".repeat(col_diff)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell("", col_temp_alarm, temp_alarm_triggered),
+                    render_cell("", col_power, power_alarm_triggered),
+                    render_cell("", col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell(&header_temp_alarm, col_temp_alarm, temp_alarm_triggered),
+                    render_cell(header_power, col_power, power_alarm_triggered),
+                    render_cell(&header_diff, col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell("", col_temp_alarm, temp_alarm_triggered),
+                    render_cell("", col_power, power_alarm_triggered),
+                    render_cell("", col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell(&temp_alarm_line_1, col_temp_alarm, temp_alarm_triggered),
+                    render_cell(&power_line_1, col_power, power_alarm_triggered),
+                    render_cell(&diff_line_1, col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell("", col_temp_alarm, temp_alarm_triggered),
+                    render_cell("", col_power, power_alarm_triggered),
+                    render_cell("", col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell(&temp_alarm_line_2, col_temp_alarm, temp_alarm_triggered),
+                    render_cell(&power_line_2, col_power, power_alarm_triggered),
+                    render_cell(&diff_line_2, col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "│{}│{}│{}│",
+                    render_cell("", col_temp_alarm, temp_alarm_triggered),
+                    render_cell("", col_power, power_alarm_triggered),
+                    render_cell("", col_diff, diff_alarm_triggered)
+                ));
+
+                emit(format!(
+                    "└{}┴{}┴{}┘",
+                    "─".repeat(col_temp_alarm),
+                    "─".repeat(col_power),
+                    "─".repeat(col_diff)
+                ));
+            } else {
+                let col_alarm = term_width.saturating_sub(2);
+                let alarm_inner = col_alarm.saturating_sub(4);
+                let header_temp_alarm = label_value_line("Temperature Limit:", &temp_limit_value, alarm_inner);
+                let header_diff = label_value_line_min_gap(diff_label, &diff_value, alarm_inner, 3);
+                let temp_alarm_line_1 = label_value_line("Sensor:", max_temp_sensor, alarm_inner);
+                let temp_alarm_line_2 = label_value_line("MAX Temperature:", &max_temp_value_str, alarm_inner);
+                let power_line_1 = label_value_line("Threshold:", &power_threshold_value, alarm_inner);
+                let power_line_2 = label_value_line("Current:", &power_current_value, alarm_inner);
+                let diff_line_1 = label_value_line("Threshold:", &diff_threshold_value, alarm_inner);
+                let diff_line_2 = label_value_line("Current:", &diff_current_value, alarm_inner);
+
+                emit(format!(
+                    "┌{}┐",
+                    "─".repeat(col_alarm)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell("", col_alarm, false)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell("Alarms:", col_alarm, false)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell("", col_alarm, false)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&header_temp_alarm, col_alarm, temp_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&temp_alarm_line_1, col_alarm, temp_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&temp_alarm_line_2, col_alarm, temp_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell("", col_alarm, false)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(header_power, col_alarm, power_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&power_line_1, col_alarm, power_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&power_line_2, col_alarm, power_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell("", col_alarm, false)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&header_diff, col_alarm, diff_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&diff_line_1, col_alarm, diff_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell(&diff_line_2, col_alarm, diff_alarm_triggered)
+                ));
+                emit(format!(
+                    "│{}│",
+                    render_cell("", col_alarm, false)
+                ));
+                emit(format!(
+                    "└{}┘",
+                    "─".repeat(col_alarm)
+                ));
+            }
+        }
 
         if let Some(ref path) = dump_path {
             dump_output.push_str(&frame_output);
