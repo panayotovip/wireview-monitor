@@ -350,56 +350,48 @@ fn draw_current_bars(current: f64, max_amps: f64, width: usize) -> (String, Stri
     (with_dots, no_dots)
 }
 
-/// Draw 3-row braille graph for history
-/// Returns (top_row, mid_row, bot_row)
-fn draw_history_3rows(history: &[f64], width: usize, max_val: f64) -> (String, String, String) {
+/// Draw 2-row braille graph for history
+/// Returns (top_row, mid_row)
+fn draw_history_2rows(history: &[f64], width: usize, max_val: f64) -> (String, String) {
     let mut top = String::new();
     let mut mid = String::new();
-    let mut bot = String::new();
-    
-    if history.is_empty() {
-        return (" ".repeat(width), " ".repeat(width), " ".repeat(width));
+
+    if history.is_empty() || width == 0 {
+        return (" ".repeat(width), " ".repeat(width));
     }
-    
+
     // Take last `width` points
     let start = history.len().saturating_sub(width);
     let data = &history[start..];
-    
+
     // Left padding if not enough data
     let padding = width.saturating_sub(data.len());
     top.push_str(&" ".repeat(padding));
     mid.push_str(&" ".repeat(padding));
-    bot.push_str(&" ".repeat(padding));
-    
+
     for &val in data {
-        // Normalize to 0-1 based on max_val
-        let ratio = (val / max_val).min(1.0);
-        // Convert to 0-8 levels (for 3 rows)
-        let level = (ratio * 8.0) as u8;
-        
-        // Braille chars for different levels
-        // Bottom row: levels 1-3
-        // Middle row: levels 4-6  
-        // Top row: levels 7-8
-        
-        let (t, m, b) = match level {
-            0 => (' ', ' ', ' '),
-            1 => (' ', ' ', '⣀'),
-            2 => (' ', ' ', '⣤'),
-            3 => (' ', ' ', '⣶'),
-            4 => (' ', '⣀', '⣿'),
-            5 => (' ', '⣤', '⣿'),
-            6 => (' ', '⣶', '⣿'),
-            7 => ('⣀', '⣿', '⣿'),
-            _ => ('⣿', '⣿', '⣿'),
+        let ratio = (val / max_val).min(1.0).max(0.0);
+        let level = (ratio * 8.0).round() as u8;
+
+        // Fill from bottom to top across 8 levels (4 dots per row)
+        // 0..4 fills mid row, 5..8 fills top row while mid stays full
+        let (t, m) = match level {
+            0 => (' ', ' '),
+            1 => (' ', '⣀'),
+            2 => (' ', '⣤'),
+            3 => (' ', '⣶'),
+            4 => (' ', '⣿'),
+            5 => ('⣀', '⣿'),
+            6 => ('⣤', '⣿'),
+            7 => ('⣶', '⣿'),
+            _ => ('⣿', '⣿'),
         };
-        
+
         top.push(t);
         mid.push(m);
-        bot.push(b);
     }
-    
-    (top, mid, bot)
+
+    (top, mid)
 }
 
 fn live_mode(
@@ -519,7 +511,7 @@ fn live_mode(
                 bar_width,
             );
             let current_empty = render_current_cell(&bar_fill, None, current_col_width, bar_width);
-            let (hist_top, hist_mid, hist_bot) = draw_history_3rows(&history[i], history_width, config.per_pin_current_max);
+            let (hist_top, hist_mid) = draw_history_2rows(&history[i], history_width, config.per_pin_current_max);
             
             let pin_cell = format!("{:^width$}", i + 1, width = col_pin);
             let power_cell = pad_cell_right(&format_value(pin.power, "W", decimal_places), col_power);
@@ -546,15 +538,6 @@ fn live_mode(
                 current_mid,
                 hist_mid
             ));
-            // Row 3 (bottom)
-            emit(format!(
-                "│{}│{}│{}│{}│{}",
-                empty_pin,
-                empty_power,
-                empty_voltage,
-                current_empty,
-                hist_bot
-            ));
             
             // Separator between pins
             emit(format!(
@@ -577,7 +560,7 @@ fn live_mode(
             bar_width,
         );
         let total_current_empty = render_current_cell(&total_bar_fill, None, current_col_width, bar_width);
-        let (tot_top, tot_mid, tot_bot) = draw_history_3rows(&history[6], history_width, total_current_max);
+        let (tot_top, tot_mid) = draw_history_2rows(&history[6], history_width, total_current_max);
         
         let total_pin_cell = format!("{:^width$}", "TOT", width = col_pin);
             let total_power_cell = pad_cell_right(&format_value(data.total_power, "W", decimal_places), col_power);
@@ -601,14 +584,6 @@ fn live_mode(
             total_voltage_cell,
             total_current_mid,
             tot_mid
-        ));
-        emit(format!(
-            "│{}│{}│{}│{}│{}",
-            empty_pin,
-            empty_power,
-            empty_voltage,
-            total_current_empty,
-            tot_bot
         ));
         
         // Bottom border of Box 2
