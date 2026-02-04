@@ -80,7 +80,7 @@ sudo make install
 
 ## Configuration
 
-Configuration file: `/etc/wireview-monitor.conf`
+Configuration file: `/etc/wireview-monitor/config.conf`
 ```ini
 # Update interval in milliseconds
 update_interval = 500
@@ -104,11 +104,6 @@ device = auto
 # Log level for systemd journal: error, warn, info, debug
 log_level = error
 
-# User-defined log file (leave empty to disable)
-user_log_file =
-
-# Log level for user log file: error, warn, info, debug
-user_log_file_level = debug
 ```
 
 After changing configuration, restart the service:
@@ -256,7 +251,8 @@ This removes the binary, systemd service, and udev rules, but preserves the conf
 To completely remove all files including configuration:
 ```bash
 sudo make uninstall
-sudo rm /etc/wireview-monitor.conf
+sudo rm /etc/wireview-monitor/config.conf
+sudo rmdir /etc/wireview-monitor
 ```
 
 ## License

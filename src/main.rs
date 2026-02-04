@@ -15,6 +15,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use log::LevelFilter;
+use std::env;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Конвертира string към LevelFilter за логването
 fn parse_log_level(level: &str) -> LevelFilter {
@@ -28,7 +31,7 @@ fn parse_log_level(level: &str) -> LevelFilter {
     }
 }
 
-/// Настройва логването: stdout с journal_level, опционално file с file_level
+/// Настройва логването: stdout с journal_level
 fn setup_logging(config: &Config) -> Result<(), fern::InitError> {
     let journal_level = parse_log_level(&config.log_level);
     
@@ -49,25 +52,28 @@ fn setup_logging(config: &Config) -> Result<(), fern::InitError> {
             .chain(std::io::stdout())
     );
 
-    // File logger ако е конфигуриран
-    if let Some(ref log_file) = config.user_log_file {
-        if !log_file.is_empty() {
-            let file_level = parse_log_level(&config.user_log_file_level);
-            let file = fern::log_file(log_file)?;
-            
-            base_config = base_config.chain(
-                fern::Dispatch::new()
-                    .level(file_level)
-                    .chain(file)
-            );
-        }
-    }
-
     base_config.apply()?;
     Ok(())
 }
 
 fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "--version" | "-v" => {
+                println!("wireview-daemon {}", VERSION);
+                return;
+            }
+            "--help" | "-h" => {
+                println!("wireview-daemon {}", VERSION);
+                println!("Usage: wireview-daemon");
+                println!("  --version, -v   Show version");
+                println!("  --help, -h      Show this help");
+                return;
+            }
+            _ => {}
+        }
+    }
     // Зареждане на конфигурацията първо (нужна за логването)
     let config = Config::load();
     

@@ -525,16 +525,16 @@ fn live_mode(
             format!("  {}  ", inner)
         };
 
-        let cli_interval_text = format!("CLI interval: {:.1}s", config.interval);
-        let daemon_interval_text = format!("Daemon interval: {}ms", daemon_update_interval);
+        let cli_interval_text = format!("WIREVIEW refresh: {:.1}s", config.interval);
+        let daemon_interval_text = format!("WIREVIEW daemon refresh: {}ms", daemon_update_interval);
         let uptime = now.duration_since(cli_start);
         let uptime_text = format!(
-            "CLI uptime: {:02}:{:02}:{:02}",
+            "WIREVIEW uptime: {:02}:{:02}:{:02}",
             uptime.as_secs() / 3600,
             (uptime.as_secs() % 3600) / 60,
             uptime.as_secs() % 60
         );
-        let session_energy_text = format!("Session: {}", format_energy(session_energy_wh, decimal_places));
+        let session_energy_text = format!("POWER used: {}", format_energy(session_energy_wh, decimal_places));
 
         emit(format!(
             "┌{}┬{}┬{}┬{}┐",
