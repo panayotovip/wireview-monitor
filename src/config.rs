@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/wireview-monitor.conf";
+const DEFAULT_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 
 #[derive(Debug, Deserialize)]
 

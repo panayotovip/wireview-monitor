@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor.conf";
+const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
 const DEFAULT_DECIMAL_PLACES: u8 = 1;
 const VERSION: &str = "0.1.2";
