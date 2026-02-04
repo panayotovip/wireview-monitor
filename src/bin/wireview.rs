@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -13,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
 const DEFAULT_DECIMAL_PLACES: u8 = 1;
-const VERSION: &str = "0.1.2";
+const VERSION: &str = "0.1.3";
 const HISTORY_SECONDS: u64 = 120;
 const DEFAULT_DUMP_FRAMES: usize = 5;
 
@@ -46,6 +46,9 @@ struct DaemonConfig {
 
     #[serde(default = "default_runtime_dir")]
     runtime_dir: String,
+
+    #[serde(default = "default_update_interval_ms")]
+    update_interval: u64,
 }
 
 fn default_interval() -> f64 { 2.0 }
@@ -55,6 +58,7 @@ fn default_alarm_current_diff() -> f64 { 4.0 }
 fn default_alarm_temperature() -> f64 { 60.0 }
 fn default_decimal_places() -> u8 { DEFAULT_DECIMAL_PLACES }
 fn default_runtime_dir() -> String { DEFAULT_RUNTIME_DIR.to_string() }
+fn default_update_interval_ms() -> u64 { 500 }
 
 impl Default for CliConfig {
     fn default() -> Self {
@@ -130,6 +134,7 @@ impl Default for DaemonConfig {
         DaemonConfig {
             decimal_places: default_decimal_places(),
             runtime_dir: default_runtime_dir(),
+            update_interval: default_update_interval_ms(),
         }
     }
 }
@@ -154,6 +159,17 @@ fn format_number(value: f64, decimal_places: u8) -> String {
 
 fn format_value(value: f64, unit: &str, decimal_places: u8) -> String {
     format!("{} {}", format_number(value, decimal_places), unit)
+}
+
+fn format_energy(value_wh: f64, decimal_places: u8) -> String {
+    let units = ["Wh", "kWh", "MWh", "GWh", "TWh"];
+    let mut value = value_wh.max(0.0);
+    let mut idx = 0;
+    while value >= 1000.0 && idx < units.len() - 1 {
+        value /= 1000.0;
+        idx += 1;
+    }
+    format!("{} {}", format_number(value, decimal_places), units[idx])
 }
 
 fn celsius_to_fahrenheit(value: f64) -> f64 {
@@ -189,6 +205,15 @@ fn pad_right_visual(value: &str, width: usize) -> String {
     let trimmed = trim_to_visual_width(value, width);
     let pad = width.saturating_sub(visual_width(&trimmed));
     format!("{}{}", trimmed, " ".repeat(pad))
+}
+
+fn pad_center_visual(value: &str, width: usize) -> String {
+    let trimmed = trim_to_visual_width(value, width);
+    let content_width = visual_width(&trimmed);
+    let pad_total = width.saturating_sub(content_width);
+    let left_pad = pad_total / 2;
+    let right_pad = pad_total.saturating_sub(left_pad);
+    format!("{}{}{}", " ".repeat(left_pad), trimmed, " ".repeat(right_pad))
 }
 
 
@@ -398,6 +423,7 @@ fn live_mode(
     config: &CliConfig,
     runtime_dir: &str,
     decimal_places: u8,
+    daemon_update_interval: u64,
     dump_path: Option<String>,
     dump_frames: usize,
 ) {
@@ -409,6 +435,9 @@ fn live_mode(
     let total_current_max = config.per_pin_current_max * 6.0;
     let mut dump_remaining = dump_frames;
     let mut dump_output = String::new();
+    let cli_start = Instant::now();
+    let mut last_energy_tick: Option<Instant> = None;
+    let mut session_energy_wh = 0.0;
     
     loop {
         clear_screen();
@@ -429,6 +458,13 @@ fn live_mode(
                 continue;
             }
         };
+
+        let now = Instant::now();
+        if let Some(prev) = last_energy_tick {
+            let dt = now.duration_since(prev).as_secs_f64();
+            session_energy_wh += data.total_power * dt / 3600.0;
+        }
+        last_energy_tick = Some(now);
 
         // Update history
         for (i, pin) in data.pins.iter().enumerate() {
@@ -451,6 +487,77 @@ fn live_mode(
         let max_pin = currents.iter().position(|&c| (c - max_current).abs() < 0.001).unwrap_or(0) + 1;
 
         let term_width = get_terminal_width();
+
+        let stats_min_col = 22;
+        let stats_min_total = stats_min_col * 4;
+        let stats_inner_width = term_width.saturating_sub(5);
+        let (col_stats_1, col_stats_2, col_stats_3, col_stats_4) = if stats_inner_width >= stats_min_total {
+            let mut col1 = stats_min_col;
+            let mut col2 = stats_min_col;
+            let mut col3 = stats_min_col;
+            let mut col4 = stats_min_col;
+            let extra = stats_inner_width - stats_min_total;
+            let cols = [&mut col1, &mut col2, &mut col3, &mut col4];
+            for i in 0..extra {
+                *cols[i % cols.len()] += 1;
+            }
+            (col1, col2, col3, col4)
+        } else {
+            let base = stats_inner_width / 4;
+            let remainder = stats_inner_width % 4;
+            (
+                base + if remainder > 0 { 1 } else { 0 },
+                base + if remainder > 1 { 1 } else { 0 },
+                base + if remainder > 2 { 1 } else { 0 },
+                base,
+            )
+        };
+
+        let render_stats_cell = |content: &str, width: usize| -> String {
+            if width == 0 {
+                return String::new();
+            }
+            if width <= 4 {
+                return pad_center_visual(content, width);
+            }
+            let inner_width = width.saturating_sub(4);
+            let inner = pad_center_visual(content, inner_width);
+            format!("  {}  ", inner)
+        };
+
+        let cli_interval_text = format!("CLI interval: {:.1}s", config.interval);
+        let daemon_interval_text = format!("Daemon interval: {}ms", daemon_update_interval);
+        let uptime = now.duration_since(cli_start);
+        let uptime_text = format!(
+            "CLI uptime: {:02}:{:02}:{:02}",
+            uptime.as_secs() / 3600,
+            (uptime.as_secs() % 3600) / 60,
+            uptime.as_secs() % 60
+        );
+        let session_energy_text = format!("Session: {}", format_energy(session_energy_wh, decimal_places));
+
+        emit(format!(
+            "┌{}┬{}┬{}┬{}┐",
+            "─".repeat(col_stats_1),
+            "─".repeat(col_stats_2),
+            "─".repeat(col_stats_3),
+            "─".repeat(col_stats_4)
+        ));
+        emit(format!(
+            "│{}│{}│{}│{}│",
+            render_stats_cell(&cli_interval_text, col_stats_1),
+            render_stats_cell(&daemon_interval_text, col_stats_2),
+            render_stats_cell(&uptime_text, col_stats_3),
+            render_stats_cell(&session_energy_text, col_stats_4)
+        ));
+        emit(format!(
+            "└{}┴{}┴{}┴{}┘",
+            "─".repeat(col_stats_1),
+            "─".repeat(col_stats_2),
+            "─".repeat(col_stats_3),
+            "─".repeat(col_stats_4)
+        ));
+        emit("".to_string());
         
         // Fixed widths for columns
         let bar_width = 20;
@@ -1189,6 +1296,7 @@ fn main() {
             &config,
             &daemon_config.runtime_dir,
             daemon_config.decimal_places,
+            daemon_config.update_interval,
             dump_path,
             dump_frames,
         );
