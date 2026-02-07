@@ -292,7 +292,7 @@ struct SnapshotTotal {
 
 #[derive(Debug, Deserialize)]
 struct Snapshot {
-    timestamp_s: u64,
+    timestamp: u64,
     timestamp_ms: u64,
     temperature: SnapshotTemperature,
     pins: Vec<SnapshotPin>,
@@ -317,7 +317,7 @@ fn read_sensor_data(runtime_dir: &str) -> Option<SensorData> {
 
     let snapshot_contents = fs::read_to_string(&snapshot_path).ok()?;
     let snapshot: Snapshot = serde_json::from_str(&snapshot_contents).ok()?;
-    let _ = snapshot.timestamp_s;
+    let _ = snapshot.timestamp;
     let _ = snapshot.timestamp_ms;
 
     let mut pins_sorted = snapshot.pins;

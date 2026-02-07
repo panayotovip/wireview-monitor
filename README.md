@@ -167,7 +167,7 @@ The daemon also writes a full snapshot for atomic reads:
 Example:
 ```json
 {
-  "timestamp_s": 1700000000,
+  "timestamp": 1700000000,
   "timestamp_ms": 1700000000000,
   "temperature": { "in": 32.57, "out": 28.34, "ts1": 26.91, "ts2": 34.28, "unit": "C" },
   "pins": [
@@ -294,8 +294,6 @@ Ongoing development requires ongoing resources, including:
 - Documentation and community support
 
 Your contribution helps keep this project alive and actively maintained.
-
-**[Donation links here]**
 
 **PayPal:** [paypal.me](https://paypal.me/panayotovip)
 

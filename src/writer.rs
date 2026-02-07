@@ -44,7 +44,7 @@ struct SnapshotTotal {
 
 #[derive(Serialize)]
 struct Snapshot {
-    timestamp_s: u64,
+    timestamp: u64,
     timestamp_ms: u64,
     temperature: SnapshotTemperature,
     pins: Vec<SnapshotPin>,
@@ -154,7 +154,7 @@ impl Writer {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| format!("Failed to read system time: {}", e))?;
 
-        let timestamp_s = duration.as_secs();
+        let timestamp = duration.as_secs();
         let timestamp_ms = duration.as_millis() as u64;
 
         let unit = self.temperature_unit.to_uppercase();
@@ -182,7 +182,7 @@ impl Writer {
         };
 
         let snapshot = Snapshot {
-            timestamp_s,
+            timestamp,
             timestamp_ms,
             temperature,
             pins,
