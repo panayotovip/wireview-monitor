@@ -13,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
 const DEFAULT_DECIMAL_PLACES: u8 = 1;
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.2.0";
 const HISTORY_SECONDS: u64 = 120;
 const DEFAULT_DUMP_FRAMES: usize = 5;
 
@@ -143,16 +143,6 @@ impl Default for DaemonConfig {
 // Data Reading - reads values from /run/wireview-monitor/
 // ============================================================================
 
-fn read_value(path: &str) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
-fn read_float(path: &str) -> Option<f64> {
-    read_value(path).and_then(|s| {
-        s.split_whitespace().next().and_then(|n| n.parse().ok())
-    })
-}
-
 fn format_number(value: f64, decimal_places: u8) -> String {
     format!("{:.prec$}", value, prec = decimal_places as usize)
 }
@@ -274,6 +264,41 @@ struct SensorData {
     total_voltage: f64,
 }
 
+#[derive(Debug, Deserialize)]
+struct SnapshotTemperature {
+    #[serde(rename = "in")]
+    temp_in: f64,
+    #[serde(rename = "out")]
+    temp_out: f64,
+    ts1: f64,
+    ts2: f64,
+    unit: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotPin {
+    pin: usize,
+    voltage: f64,
+    current: f64,
+    power: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotTotal {
+    voltage: f64,
+    current: f64,
+    power: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Snapshot {
+    timestamp_s: u64,
+    timestamp_ms: u64,
+    temperature: SnapshotTemperature,
+    pins: Vec<SnapshotPin>,
+    total: SnapshotTotal,
+}
+
 struct PinData {
     current: f64,
     voltage: f64,
@@ -285,29 +310,50 @@ fn read_sensor_data(runtime_dir: &str) -> Option<SensorData> {
         return None;
     }
 
-    // Extract temperature unit from first temp reading
-    let temp_in_str = read_value(&format!("{}/temperature/in", runtime_dir))?;
-    let temp_unit = if temp_in_str.contains("°F") { "°F" } else { "°C" }.to_string();
-
-    let mut pins = Vec::new();
-    for i in 1..=6 {
-        pins.push(PinData {
-            current: read_float(&format!("{}/pin{}/current", runtime_dir, i))?,
-            voltage: read_float(&format!("{}/pin{}/voltage", runtime_dir, i))?,
-            power: read_float(&format!("{}/pin{}/power", runtime_dir, i))?,
-        });
+    let snapshot_path = format!("{}/snapshot.json", runtime_dir);
+    if !Path::new(&snapshot_path).exists() {
+        return None;
     }
 
+    let snapshot_contents = fs::read_to_string(&snapshot_path).ok()?;
+    let snapshot: Snapshot = serde_json::from_str(&snapshot_contents).ok()?;
+    let _ = snapshot.timestamp_s;
+    let _ = snapshot.timestamp_ms;
+
+    let mut pins_sorted = snapshot.pins;
+    if pins_sorted.len() != 6 {
+        return None;
+    }
+    pins_sorted.sort_by_key(|pin| pin.pin);
+    if pins_sorted.iter().enumerate().any(|(i, pin)| pin.pin != i + 1) {
+        return None;
+    }
+
+    let pins: Vec<PinData> = pins_sorted
+        .into_iter()
+        .map(|pin| PinData {
+            current: pin.current,
+            voltage: pin.voltage,
+            power: pin.power,
+        })
+        .collect();
+
+    let temp_unit = if snapshot.temperature.unit.to_uppercase() == "F" {
+        "°F".to_string()
+    } else {
+        "°C".to_string()
+    };
+
     Some(SensorData {
-        temp_in: read_float(&format!("{}/temperature/in", runtime_dir))?,
-        temp_out: read_float(&format!("{}/temperature/out", runtime_dir))?,
-        temp_ts1: read_float(&format!("{}/temperature/ts1", runtime_dir))?,
-        temp_ts2: read_float(&format!("{}/temperature/ts2", runtime_dir))?,
+        temp_in: snapshot.temperature.temp_in,
+        temp_out: snapshot.temperature.temp_out,
+        temp_ts1: snapshot.temperature.ts1,
+        temp_ts2: snapshot.temperature.ts2,
         temp_unit,
         pins,
-        total_power: read_float(&format!("{}/total/power", runtime_dir))?,
-        total_current: read_float(&format!("{}/total/current", runtime_dir))?,
-        total_voltage: read_float(&format!("{}/total/voltage", runtime_dir))?,
+        total_power: snapshot.total.power,
+        total_current: snapshot.total.current,
+        total_voltage: snapshot.total.voltage,
     })
 }
 

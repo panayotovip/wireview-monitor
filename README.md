@@ -116,51 +116,72 @@ sudo systemctl restart wireview-daemon
 Once installed, sensor data is available in `/run/wireview-monitor/`:
 ```bash
 # Temperature sensors
-cat /run/wireview-monitor/temperature/in      # "32.5 °C"
-cat /run/wireview-monitor/temperature/out     # "28.3 °C"
-cat /run/wireview-monitor/temperature/ts1     # "26.9 °C"
-cat /run/wireview-monitor/temperature/ts2     # "34.2 °C"
+cat /run/wireview-monitor/temperature/in      # "32.57 °C"
+cat /run/wireview-monitor/temperature/out     # "28.34 °C"
+cat /run/wireview-monitor/temperature/ts1     # "26.91 °C"
+cat /run/wireview-monitor/temperature/ts2     # "34.28 °C"
 
 # Pin 1
-cat /run/wireview-monitor/pin1/voltage        # "12.1 V"
-cat /run/wireview-monitor/pin1/current        # "0.9 A"
-cat /run/wireview-monitor/pin1/power          # "10.3 W"
+cat /run/wireview-monitor/pin1/voltage        # "12.13 V"
+cat /run/wireview-monitor/pin1/current        # "0.94 A"
+cat /run/wireview-monitor/pin1/power          # "11.40 W"
 
 # Pin 2
-cat /run/wireview-monitor/pin2/voltage        # "11.8 V"
-cat /run/wireview-monitor/pin2/current        # "0.8 A"
-cat /run/wireview-monitor/pin2/power          # "10.1 W"
+cat /run/wireview-monitor/pin2/voltage        # "11.87 V"
+cat /run/wireview-monitor/pin2/current        # "0.83 A"
+cat /run/wireview-monitor/pin2/power          # "9.85 W"
 
 # Pin 3
-cat /run/wireview-monitor/pin3/voltage        # "12.5 V"
-cat /run/wireview-monitor/pin3/current        # "0.9 A"
-cat /run/wireview-monitor/pin3/power          # "10.5 W"
+cat /run/wireview-monitor/pin3/voltage        # "12.52 V"
+cat /run/wireview-monitor/pin3/current        # "0.92 A"
+cat /run/wireview-monitor/pin3/power          # "11.52 W"
 
 # Pin 4
-cat /run/wireview-monitor/pin4/voltage        # "11.4 V"
-cat /run/wireview-monitor/pin4/current        # "0.8 A"
-cat /run/wireview-monitor/pin4/power          # "9.8 W"
+cat /run/wireview-monitor/pin4/voltage        # "11.43 V"
+cat /run/wireview-monitor/pin4/current        # "0.79 A"
+cat /run/wireview-monitor/pin4/power          # "9.03 W"
 
 # Pin 5
-cat /run/wireview-monitor/pin5/voltage        # "12.2 V"
-cat /run/wireview-monitor/pin5/current        # "0.9 A"
-cat /run/wireview-monitor/pin5/power          # "10.4 W"
+cat /run/wireview-monitor/pin5/voltage        # "12.21 V"
+cat /run/wireview-monitor/pin5/current        # "0.88 A"
+cat /run/wireview-monitor/pin5/power          # "10.74 W"
 
 # Pin 6
-cat /run/wireview-monitor/pin6/voltage        # "11.6 V"
-cat /run/wireview-monitor/pin6/current        # "0.9 A"
-cat /run/wireview-monitor/pin6/power          # "10.7 W"
+cat /run/wireview-monitor/pin6/voltage        # "11.68 V"
+cat /run/wireview-monitor/pin6/current        # "0.95 A"
+cat /run/wireview-monitor/pin6/power          # "11.10 W"
 
 # Totals
-cat /run/wireview-monitor/total/voltage       # "11.6 V"
-cat /run/wireview-monitor/total/current       # "5.2 A"
-cat /run/wireview-monitor/total/power         # "62.8 W"
+cat /run/wireview-monitor/total/voltage       # "11.98 V"
+cat /run/wireview-monitor/total/current       # "5.31 A"
+cat /run/wireview-monitor/total/power         # "63.64 W"
+```
+
+### JSON snapshot
+
+The daemon also writes a full snapshot for atomic reads:
+```
+/run/wireview-monitor/snapshot.json
+```
+
+Example:
+```json
+{
+  "timestamp_s": 1700000000,
+  "timestamp_ms": 1700000000000,
+  "temperature": { "in": 32.57, "out": 28.34, "ts1": 26.91, "ts2": 34.28, "unit": "C" },
+  "pins": [
+    { "pin": 1, "voltage": 12.13, "current": 0.94, "power": 11.40 }
+  ],
+  "total": { "voltage": 11.98, "current": 5.31, "power": 63.64 }
+}
 ```
 
 ### File structure
 
 ```
 /run/wireview-monitor/
+├── snapshot.json
 ├── temperature/
 │   ├── in
 │   ├── out
