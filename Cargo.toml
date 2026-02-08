@@ -20,8 +20,10 @@ log = "0.4"
 fern = "0.7"
 chrono = "0.4"
 signal-hook = "0.3"
-term_size = "0.3"
 unicode-width = "0.1"
+ratatui = "0.28"
+crossterm = "0.28"
+ansi-to-tui = "6.0"
 
 [profile.release]
 strip = true

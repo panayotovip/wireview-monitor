@@ -4,25 +4,34 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use libc;
 
 use serde::{Deserialize, Serialize};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use ratatui::widgets::Paragraph;
+use ratatui::text::Text;
+use ansi_to_tui::IntoText;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::execute;
 
 const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
 const DEFAULT_DECIMAL_PLACES: u8 = 1;
-const VERSION: &str = "0.2.0";
-const HISTORY_SECONDS: u64 = 120;
+const VERSION: &str = "0.3.0";
+const HISTORY_SECONDS: u64 = 180;
 
 // ============================================================================
 // Configuration - reads/writes ~/.config/wireview-monitor/config.conf
 // ============================================================================
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CliConfig {
     #[serde(default = "default_interval")]
     interval: f64,
@@ -38,6 +47,9 @@ struct CliConfig {
 
     #[serde(default = "default_alarm_temperature")]
     alarm_temperature: f64,
+
+    #[serde(default = "default_alarm_beep_interval")]
+    alarm_beep_interval: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +77,7 @@ fn default_per_pin_current_max() -> f64 { 10.0 }
 fn default_alarm_power() -> f64 { 660.0 }
 fn default_alarm_current_diff() -> f64 { 4.0 }
 fn default_alarm_temperature() -> f64 { 60.0 }
+fn default_alarm_beep_interval() -> f64 { 20.0 }
 fn default_decimal_places() -> u8 { DEFAULT_DECIMAL_PLACES }
 fn default_runtime_dir() -> String { DEFAULT_RUNTIME_DIR.to_string() }
 fn default_update_interval_s() -> f64 { 0.5 }
@@ -80,6 +93,7 @@ impl Default for CliConfig {
             alarm_power: default_alarm_power(),
             alarm_current_diff: default_alarm_current_diff(),
             alarm_temperature: default_alarm_temperature(),
+            alarm_beep_interval: default_alarm_beep_interval(),
         }
     }
 }
@@ -123,9 +137,12 @@ impl CliConfig {
              # Current difference alarm threshold in Amps\n\
              alarm_current_diff = {}\n\n\
              # Temperature alarm threshold in current unit (default: 60°C or 140°F)\n\
-             alarm_temperature = {}\n",
+             alarm_temperature = {}\n\n\
+             # Alarm beep interval in seconds (terminal bell)\n\
+             alarm_beep_interval = {}\n",
             self.interval, self.per_pin_current_max,
-            self.alarm_power, self.alarm_current_diff, self.alarm_temperature
+            self.alarm_power, self.alarm_current_diff, self.alarm_temperature,
+            self.alarm_beep_interval
         );
 
         fs::write(&path, content).ok();
@@ -186,22 +203,62 @@ fn pad_left(value: &str, width: usize) -> String {
 }
 
 fn visual_width(value: &str) -> usize {
-    UnicodeWidthStr::width(value)
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut width = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = value[i..].chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+        width += UnicodeWidthChar::width(ch).unwrap_or(0);
+        i += ch_len;
+    }
+    width
 }
 
 fn trim_to_visual_width(value: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    let mut result = String::new();
+    let bytes = value.as_bytes();
+    let mut i = 0;
     let mut width = 0;
-    for ch in value.chars() {
+    let mut result = String::new();
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
+            if let Ok(seq) = std::str::from_utf8(&bytes[start..i]) {
+                result.push_str(seq);
+            }
+            continue;
+        }
+        let ch = value[i..].chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
         let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
         if width + ch_width > max_width {
             break;
         }
         result.push(ch);
         width += ch_width;
+        i += ch_len;
     }
     result
 }
@@ -408,62 +465,6 @@ fn read_sensor_data(runtime_dir: &str) -> Option<SensorData> {
 // Terminal input and UI helpers
 // ============================================================================
 
-struct TerminalState {
-    orig_termios: libc::termios,
-    orig_flags: i32,
-}
-
-impl TerminalState {
-    fn enable_raw() -> io::Result<Self> {
-        let fd = libc::STDIN_FILENO;
-        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let orig_termios = unsafe { termios.assume_init() };
-        let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if orig_flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let state = TerminalState { orig_termios, orig_flags };
-        state.apply_raw()?;
-        Ok(state)
-    }
-
-    fn apply_raw(&self) -> io::Result<()> {
-        let fd = libc::STDIN_FILENO;
-        let mut raw = self.orig_termios;
-        raw.c_lflag &= !(libc::ECHO | libc::ICANON);
-        raw.c_cc[libc::VMIN] = 0;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, self.orig_flags | libc::O_NONBLOCK) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn apply_cooked(&self) -> io::Result<()> {
-        let fd = libc::STDIN_FILENO;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &self.orig_termios) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, self.orig_flags) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for TerminalState {
-    fn drop(&mut self) {
-        let _ = self.apply_cooked();
-    }
-}
-
 #[derive(Debug, Copy, Clone)]
 enum Key {
     Char(char),
@@ -472,37 +473,60 @@ enum Key {
     Left,
     Right,
     Enter,
+    Tab,
     Escape,
 }
 
-fn read_key() -> Option<Key> {
-    let mut buf = [0u8; 3];
-    match io::stdin().read(&mut buf) {
-        Ok(0) => None,
-        Ok(n) => {
-            if buf[0] == b'\n' || buf[0] == b'\r' {
-                return Some(Key::Enter);
-            }
-            if buf[0] == 0x1b {
-                if n >= 3 && buf[1] == b'[' {
-                    return match buf[2] {
-                        b'A' => Some(Key::Up),
-                        b'B' => Some(Key::Down),
-                        b'C' => Some(Key::Right),
-                        b'D' => Some(Key::Left),
-                        _ => Some(Key::Escape),
-                    };
-                }
-                return Some(Key::Escape);
-            }
-            if let Some(ch) = char::from_u32(buf[0] as u32) {
-                return Some(Key::Char(ch));
-            }
-            None
-        }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
-        Err(_) => None,
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SettingField {
+    CliRefreshInterval,
+    CliPerPinCurrentMax,
+    CliAlarmPower,
+    CliAlarmCurrentDiff,
+    CliAlarmTemperature,
+    CliAlarmBeepInterval,
+    DaemonUpdateInterval,
+    DaemonTemperatureUnit,
+    DaemonDecimalPlaces,
+    DaemonDevice,
+    DaemonLogLevel,
+}
+
+fn read_key_event(timeout: Duration) -> io::Result<Option<Key>> {
+    if !event::poll(timeout)? {
+        return Ok(None);
     }
+    if let Event::Key(key) = event::read()? {
+        if key.kind != KeyEventKind::Press {
+            return Ok(None);
+        }
+        let mapped = match key.code {
+            KeyCode::Char('q') => Some(Key::Char('q')),
+            KeyCode::Char('Q') => Some(Key::Char('Q')),
+            KeyCode::Char('s') => Some(Key::Char('s')),
+            KeyCode::Char('S') => Some(Key::Char('S')),
+            KeyCode::Char('h') => Some(Key::Char('h')),
+            KeyCode::Char('H') => Some(Key::Char('H')),
+            KeyCode::Char('a') => Some(Key::Char('a')),
+            KeyCode::Char('A') => Some(Key::Char('A')),
+            KeyCode::Char('b') => Some(Key::Char('b')),
+            KeyCode::Char('B') => Some(Key::Char('B')),
+            KeyCode::Char('y') => Some(Key::Char('y')),
+            KeyCode::Char('Y') => Some(Key::Char('Y')),
+            KeyCode::Char('n') => Some(Key::Char('n')),
+            KeyCode::Char('N') => Some(Key::Char('N')),
+            KeyCode::Enter => Some(Key::Enter),
+            KeyCode::Esc => Some(Key::Escape),
+            KeyCode::Tab => Some(Key::Tab),
+            KeyCode::Up => Some(Key::Up),
+            KeyCode::Down => Some(Key::Down),
+            KeyCode::Left => Some(Key::Left),
+            KeyCode::Right => Some(Key::Right),
+            _ => None,
+        };
+        return Ok(mapped);
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy)]
@@ -511,6 +535,19 @@ enum View {
     Settings,
     Help,
     ConfirmExit,
+    ConfirmChanges,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ConfirmChoice {
+    Yes,
+    No,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ChangesChoice {
+    Apply,
+    Discard,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -525,8 +562,12 @@ struct UiState {
     exit_return_view: View,
     active_tab: SettingsTab,
     cli_settings: CliConfig,
+    cli_settings_applied: CliConfig,
     daemon_settings: DaemonSettings,
+    daemon_settings_applied: DaemonSettings,
     selected_index: usize,
+    confirm_choice: ConfirmChoice,
+    confirm_changes_choice: ChangesChoice,
     status_message: Option<String>,
     status_since: Option<Instant>,
 }
@@ -539,8 +580,12 @@ impl UiState {
             exit_return_view: View::Live,
             active_tab: SettingsTab::Cli,
             cli_settings: CliConfig::load(),
-            daemon_settings: settings,
+            cli_settings_applied: CliConfig::load(),
+            daemon_settings: settings.clone(),
+            daemon_settings_applied: settings,
             selected_index: 0,
+            confirm_choice: ConfirmChoice::No,
+            confirm_changes_choice: ChangesChoice::Discard,
             status_message: None,
             status_since: None,
         }
@@ -563,42 +608,24 @@ impl UiState {
 
 fn settings_item_count(tab: SettingsTab) -> usize {
     match tab {
-        SettingsTab::Cli => 5,
+        SettingsTab::Cli => 6,
         SettingsTab::Daemon => 5,
     }
 }
 
 fn settings_item_label_value(ui: &UiState, tab: SettingsTab, index: usize) -> (String, String) {
-    let precision = ui.daemon_settings.decimal_places;
     match tab {
         SettingsTab::Cli => match index {
-            0 => (
-                "Refresh interval".to_string(),
-                format!("{}s", format_number(ui.cli_settings.interval, precision)),
-            ),
-            1 => (
-                "Per-pin current max (A)".to_string(),
-                format_number(ui.cli_settings.per_pin_current_max, precision),
-            ),
-            2 => (
-                "Alarm power (W)".to_string(),
-                format_number(ui.cli_settings.alarm_power, precision),
-            ),
-            3 => (
-                "Alarm current diff (A)".to_string(),
-                format_number(ui.cli_settings.alarm_current_diff, precision),
-            ),
-            4 => (
-                "Alarm temperature".to_string(),
-                format_number(ui.cli_settings.alarm_temperature, precision),
-            ),
+            0 => ("Refresh interval".to_string(), format!("{:.3}s", ui.cli_settings.interval)),
+            1 => ("Per-pin current max (A)".to_string(), format!("{:.0}A", ui.cli_settings.per_pin_current_max)),
+            2 => ("Alarm power (W)".to_string(), format!("{:.0}W", ui.cli_settings.alarm_power)),
+            3 => ("Alarm current diff (A)".to_string(), format!("{:.1}A", ui.cli_settings.alarm_current_diff)),
+            4 => ("Alarm temperature".to_string(), format!("{:.0}", ui.cli_settings.alarm_temperature)),
+            5 => ("Alarm beep interval".to_string(), format!("{:.3}s", ui.cli_settings.alarm_beep_interval)),
             _ => (String::new(), String::new()),
         },
         SettingsTab::Daemon => match index {
-            0 => (
-                "Update interval".to_string(),
-                format!("{}s", format_number(ui.daemon_settings.update_interval, precision)),
-            ),
+            0 => ("Update interval".to_string(), format!("{:.3}s", ui.daemon_settings.update_interval)),
             1 => ("Temperature unit".to_string(), ui.daemon_settings.temperature_unit.clone()),
             2 => ("Decimal places".to_string(), ui.daemon_settings.decimal_places.to_string()),
             3 => ("Device".to_string(), ui.daemon_settings.device.clone()),
@@ -606,6 +633,271 @@ fn settings_item_label_value(ui: &UiState, tab: SettingsTab, index: usize) -> (S
             _ => (String::new(), String::new()),
         },
     }
+}
+
+fn active_setting_field(tab: SettingsTab, index: usize) -> Option<SettingField> {
+    match tab {
+        SettingsTab::Cli => match index {
+            0 => Some(SettingField::CliRefreshInterval),
+            1 => Some(SettingField::CliPerPinCurrentMax),
+            2 => Some(SettingField::CliAlarmPower),
+            3 => Some(SettingField::CliAlarmCurrentDiff),
+            4 => Some(SettingField::CliAlarmTemperature),
+            5 => Some(SettingField::CliAlarmBeepInterval),
+            _ => None,
+        },
+        SettingsTab::Daemon => match index {
+            0 => Some(SettingField::DaemonUpdateInterval),
+            1 => Some(SettingField::DaemonTemperatureUnit),
+            2 => Some(SettingField::DaemonDecimalPlaces),
+            3 => Some(SettingField::DaemonDevice),
+            4 => Some(SettingField::DaemonLogLevel),
+            _ => None,
+        },
+    }
+}
+
+fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+fn round_to(value: f64, decimals: u32) -> f64 {
+    let factor = 10f64.powi(decimals as i32);
+    (value * factor).round() / factor
+}
+
+fn apply_setting_delta(ui: &mut UiState, field: SettingField, delta: i32) -> bool {
+    match field {
+        SettingField::CliRefreshInterval => {
+            let step = 0.250;
+            let mut value = ui.cli_settings.interval + (delta as f64) * step;
+            value = clamp_f64(value, 0.250, 3.000);
+            ui.cli_settings.interval = round_to(value, 3);
+            true
+        }
+        SettingField::CliPerPinCurrentMax => {
+            let step = 1.0;
+            let mut value = ui.cli_settings.per_pin_current_max + (delta as f64) * step;
+            value = clamp_f64(value, 2.0, 20.0);
+            ui.cli_settings.per_pin_current_max = round_to(value, 0);
+            true
+        }
+        SettingField::CliAlarmPower => {
+            let step = 10.0;
+            let mut value = ui.cli_settings.alarm_power + (delta as f64) * step;
+            value = clamp_f64(value, 100.0, 1000.0);
+            ui.cli_settings.alarm_power = round_to(value, 0);
+            true
+        }
+        SettingField::CliAlarmCurrentDiff => {
+            let step = 0.1;
+            let mut value = ui.cli_settings.alarm_current_diff + (delta as f64) * step;
+            value = clamp_f64(value, 0.1, 5.0);
+            ui.cli_settings.alarm_current_diff = round_to(value, 1);
+            true
+        }
+        SettingField::CliAlarmTemperature => {
+            let step = 1.0;
+            let mut value = ui.cli_settings.alarm_temperature + (delta as f64) * step;
+            value = clamp_f64(value, 40.0, 100.0);
+            ui.cli_settings.alarm_temperature = round_to(value, 0);
+            true
+        }
+        SettingField::CliAlarmBeepInterval => {
+            let step = 0.250;
+            let mut value = ui.cli_settings.alarm_beep_interval + (delta as f64) * step;
+            value = clamp_f64(value, 0.250, 5.000);
+            ui.cli_settings.alarm_beep_interval = round_to(value, 3);
+            true
+        }
+        SettingField::DaemonUpdateInterval => {
+            let step = 0.250;
+            let mut value = ui.daemon_settings.update_interval + (delta as f64) * step;
+            value = clamp_f64(value, 0.250, 3.000);
+            ui.daemon_settings.update_interval = round_to(value, 3);
+            true
+        }
+        SettingField::DaemonTemperatureUnit => {
+            ui.daemon_settings.temperature_unit = if ui.daemon_settings.temperature_unit.to_uppercase() == "C" {
+                "F".to_string()
+            } else {
+                "C".to_string()
+            };
+            true
+        }
+        SettingField::DaemonDecimalPlaces => {
+            let step = 1i32;
+            let mut value = ui.daemon_settings.decimal_places as i32 + delta * step;
+            if value < 0 {
+                value = 0;
+            }
+            if value > 3 {
+                value = 3;
+            }
+            ui.daemon_settings.decimal_places = value as u8;
+            true
+        }
+        SettingField::DaemonDevice => false,
+        SettingField::DaemonLogLevel => {
+            let levels = ["error", "warn", "info", "debug", "trace"];
+            let current = ui.daemon_settings.log_level.to_lowercase();
+            let mut idx = levels.iter().position(|l| *l == current).unwrap_or(0) as i32;
+            idx += delta;
+            if idx < 0 {
+                idx = 0;
+            }
+            if idx as usize >= levels.len() {
+                idx = (levels.len() - 1) as i32;
+            }
+            ui.daemon_settings.log_level = levels[idx as usize].to_string();
+            true
+        }
+    }
+}
+
+fn has_unsaved_changes(ui: &UiState) -> bool {
+    !collect_unsaved_changes(ui).0.is_empty() || !collect_unsaved_changes(ui).1.is_empty()
+}
+
+fn collect_unsaved_changes(ui: &UiState) -> (Vec<String>, Vec<String>) {
+    let mut cli = Vec::new();
+    let mut daemon = Vec::new();
+
+    let cli_fields = [
+        (SettingField::CliRefreshInterval, "Refresh interval"),
+        (SettingField::CliPerPinCurrentMax, "Per-pin current max (A)"),
+        (SettingField::CliAlarmPower, "Alarm power (W)"),
+        (SettingField::CliAlarmCurrentDiff, "Alarm current diff (A)"),
+        (SettingField::CliAlarmTemperature, "Alarm temperature"),
+        (SettingField::CliAlarmBeepInterval, "Alarm beep interval"),
+    ];
+    for (field, label) in cli_fields {
+        if let Some((old, new)) = format_change(field, ui) {
+            cli.push(format!("CLI: {}: {} -> {}", label, old, new));
+        }
+    }
+
+    let daemon_fields = [
+        (SettingField::DaemonUpdateInterval, "Update interval"),
+        (SettingField::DaemonTemperatureUnit, "Temperature unit"),
+        (SettingField::DaemonDecimalPlaces, "Decimal places"),
+        (SettingField::DaemonDevice, "Device"),
+        (SettingField::DaemonLogLevel, "Log level"),
+    ];
+    for (field, label) in daemon_fields {
+        if let Some((old, new)) = format_change(field, ui) {
+            daemon.push(format!("DAEMON: {}: {} -> {}", label, old, new));
+        }
+    }
+
+    (cli, daemon)
+}
+
+fn format_change(field: SettingField, ui: &UiState) -> Option<(String, String)> {
+    match field {
+        SettingField::CliRefreshInterval => diff_fmt(ui.cli_settings_applied.interval, ui.cli_settings.interval, |v| format!("{:.3}s", v)),
+        SettingField::CliPerPinCurrentMax => diff_fmt(ui.cli_settings_applied.per_pin_current_max, ui.cli_settings.per_pin_current_max, |v| format!("{:.0}A", v)),
+        SettingField::CliAlarmPower => diff_fmt(ui.cli_settings_applied.alarm_power, ui.cli_settings.alarm_power, |v| format!("{:.0}W", v)),
+        SettingField::CliAlarmCurrentDiff => diff_fmt(ui.cli_settings_applied.alarm_current_diff, ui.cli_settings.alarm_current_diff, |v| format!("{:.1}A", v)),
+        SettingField::CliAlarmTemperature => diff_fmt(ui.cli_settings_applied.alarm_temperature, ui.cli_settings.alarm_temperature, |v| format!("{:.0}", v)),
+        SettingField::CliAlarmBeepInterval => diff_fmt(ui.cli_settings_applied.alarm_beep_interval, ui.cli_settings.alarm_beep_interval, |v| format!("{:.0}s", v)),
+        SettingField::DaemonUpdateInterval => diff_fmt(ui.daemon_settings_applied.update_interval, ui.daemon_settings.update_interval, |v| format!("{:.3}s", v)),
+        SettingField::DaemonTemperatureUnit => diff_str(&ui.daemon_settings_applied.temperature_unit, &ui.daemon_settings.temperature_unit),
+        SettingField::DaemonDecimalPlaces => diff_int(ui.daemon_settings_applied.decimal_places, ui.daemon_settings.decimal_places),
+        SettingField::DaemonDevice => diff_str(&ui.daemon_settings_applied.device, &ui.daemon_settings.device),
+        SettingField::DaemonLogLevel => diff_str(&ui.daemon_settings_applied.log_level, &ui.daemon_settings.log_level),
+    }
+}
+
+fn diff_fmt<F: Fn(f64) -> String>(old: f64, new: f64, fmt: F) -> Option<(String, String)> {
+    if (old - new).abs() > 1e-9 {
+        Some((fmt(old), fmt(new)))
+    } else {
+        None
+    }
+}
+
+fn diff_str(old: &str, new: &str) -> Option<(String, String)> {
+    if old != new {
+        Some((old.to_string(), new.to_string()))
+    } else {
+        None
+    }
+}
+
+fn diff_int(old: u8, new: u8) -> Option<(String, String)> {
+    if old != new {
+        Some((old.to_string(), new.to_string()))
+    } else {
+        None
+    }
+}
+
+fn discard_changes(ui: &mut UiState) {
+    ui.cli_settings = ui.cli_settings_applied.clone();
+    ui.daemon_settings = ui.daemon_settings_applied.clone();
+}
+
+fn apply_all_changes(
+    ui: &mut UiState,
+    config: &mut CliConfig,
+    runtime_dir: &str,
+    daemon_update_interval: &mut f64,
+) -> Result<ApplyReport, String> {
+    let (cli_changes, daemon_changes) = collect_unsaved_changes(ui);
+    if cli_changes.is_empty() && daemon_changes.is_empty() {
+        return Ok(ApplyReport { applied: false, daemon_restarted: false });
+    }
+
+    if !cli_changes.is_empty() {
+        *config = ui.cli_settings.clone();
+        config.save();
+        ui.cli_settings_applied = ui.cli_settings.clone();
+    }
+
+    let mut daemon_restarted = false;
+    if !daemon_changes.is_empty() {
+        let message = ControlMessage {
+            action: "apply_config".to_string(),
+            payload: Some(ui.daemon_settings.clone()),
+        };
+        match send_control_message(runtime_dir, &message) {
+            Ok(response) => {
+                if !response.ok {
+                    return Err(response.message);
+                }
+                ui.daemon_settings_applied = ui.daemon_settings.clone();
+                *daemon_update_interval = ui.daemon_settings.update_interval;
+                daemon_restarted = true;
+            }
+            Err(err) => {
+                if is_permission_denied(&err) {
+                    let control_path = write_control_temp(&message)?;
+                    let result = run_sudo_control(&control_path);
+                    let _ = fs::remove_file(&control_path);
+                    result.map_err(|e| e)?;
+                    ui.daemon_settings_applied = ui.daemon_settings.clone();
+                    *daemon_update_interval = ui.daemon_settings.update_interval;
+                    daemon_restarted = true;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    Ok(ApplyReport { applied: true, daemon_restarted })
+}
+
+struct ApplyReport {
+    applied: bool,
+    daemon_restarted: bool,
 }
 
 fn read_daemon_status(runtime_dir: &str) -> Option<DaemonStatus> {
@@ -653,6 +945,41 @@ fn send_control_message(runtime_dir: &str, message: &ControlMessage) -> Result<C
     Ok(response)
 }
 
+fn write_control_temp(message: &ControlMessage) -> Result<PathBuf, String> {
+    let payload = serde_json::to_string(message)
+        .map_err(|e| format!("Failed to serialize control message: {}", e))?;
+    let mut path = std::env::temp_dir();
+    path.push(format!("wireview-control-{}.json", std::process::id()));
+    fs::write(&path, payload)
+        .map_err(|e| format!("Failed to write temp file: {}", e))?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(path)
+}
+
+fn run_sudo_control(control_path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate executable: {}", e))?;
+    let _ = disable_raw_mode();
+    let status = Command::new("sudo")
+        .arg(exe)
+        .arg("--control")
+        .arg(control_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to run sudo: {}", e))?;
+    let _ = enable_raw_mode();
+    if status.success() {
+        Ok(())
+    } else {
+        Err("sudo command failed".to_string())
+    }
+}
+
+fn is_permission_denied(err: &str) -> bool {
+    err.contains("Permission denied") || err.contains("os error 13")
+}
+
 fn run_control_mode(control_path: &str) -> Result<(), String> {
     let contents = fs::read_to_string(control_path)
         .map_err(|e| format!("Failed to read control file: {}", e))?;
@@ -669,28 +996,19 @@ fn run_control_mode(control_path: &str) -> Result<(), String> {
 }
 
 
-fn render_settings_view(ui: &UiState) {
-    let term_width = get_terminal_width();
-    let target_width = 80usize;
-    let box_width = if term_width >= target_width { target_width } else { term_width };
-    if box_width < 4 {
-        return;
+fn render_settings_view_string(ui: &UiState, term_width: usize) -> String {
+    let left_width = 80usize;
+    let right_width = 50usize;
+    let gap = 2usize;
+    let total_width = left_width + gap + right_width;
+    if term_width < left_width {
+        return String::new();
     }
-    let inner_width = box_width - 2;
-    let left_pad = term_width.saturating_sub(box_width) / 2;
+    let show_right = term_width >= total_width;
+    let total = if show_right { total_width } else { left_width };
+    let left_pad = term_width.saturating_sub(total) / 2;
     let pad = " ".repeat(left_pad);
-    let border_top = format!("{}┌{}┐", pad, "─".repeat(inner_width));
-    let border_bottom = format!("{}└{}┘", pad, "─".repeat(inner_width));
-    let boxed_line = |content: &str| -> String {
-        let trimmed = trim_to_visual_width(content, inner_width);
-        let padded = pad_right_visual(&trimmed, inner_width);
-        format!("{}│{}│", pad, padded)
-    };
-    let boxed_center_line = |content: &str| -> String {
-        let trimmed = trim_to_visual_width(content, inner_width);
-        let padded = pad_center_visual(&trimmed, inner_width);
-        format!("{}│{}│", pad, padded)
-    };
+
     let build_tab_col = |text: &str, active: bool, col_width: usize| -> String {
         let mut base = pad_center_visual(text, col_width);
         if let Some(pos) = base.find(text) {
@@ -715,28 +1033,63 @@ fn render_settings_view(ui: &UiState) {
         base
     };
 
-    clear_screen();
-    println!("{}", border_top);
-    println!("{}", boxed_line(""));
-    println!("{}", boxed_center_line("SETTINGS"));
-    println!("{}", boxed_line(""));
-    println!("{}", border_bottom);
-    println!();
-    println!("{}", border_top);
-    println!("{}", boxed_line(""));
-    let decorate_line = |line: &str, selected: bool| -> String {
-        if selected {
-            let trimmed = trim_to_visual_width(line, inner_width.saturating_sub(6));
-            let decorated = format!("<  {}  >", trimmed);
-            let centered = pad_center_visual(&decorated, inner_width);
-            invert_action_word(&centered, &trimmed)
-        } else {
-            pad_center_visual(&trim_to_visual_width(line, inner_width), inner_width)
+    let build_box_lines = |width: usize, content_lines: Vec<String>, center: bool| -> Vec<String> {
+        let inner = width.saturating_sub(2);
+        let mut lines = Vec::new();
+        lines.push(format!("┌{}┐", "─".repeat(inner)));
+        for line in content_lines {
+            let trimmed = trim_to_visual_width(&line, inner);
+            let padded = if center {
+                pad_center_visual(&trimmed, inner)
+            } else {
+                pad_right_visual(&trimmed, inner)
+            };
+            lines.push(format!("│{}│", padded));
+        }
+        lines.push(format!("└{}┘", "─".repeat(inner)));
+        lines
+    };
+
+    let mut output = Vec::new();
+    let render_side_by_side = |left_lines: Vec<String>, right_lines: Vec<String>, output: &mut Vec<String>| {
+        let max_len = left_lines.len().max(right_lines.len());
+        let left_blank = " ".repeat(left_width);
+        let right_blank = " ".repeat(right_width);
+        for i in 0..max_len {
+            let left_line = left_lines.get(i).cloned().unwrap_or_else(|| left_blank.clone());
+            if !show_right || right_lines.is_empty() {
+                output.push(format!("{}{}", pad, left_line));
+            } else {
+                let right_line = right_lines.get(i).cloned().unwrap_or_else(|| right_blank.clone());
+                output.push(format!("{}{}{}{}", pad, left_line, " ".repeat(gap), right_line));
+            }
         }
     };
 
-    let col_width = inner_width / 2;
-    let col_widths = [col_width + (inner_width % 2), col_width];
+    let title_lines = build_box_lines(
+        total,
+        vec!["".to_string(), "SETTINGS".to_string(), "".to_string()],
+        true,
+    );
+    for line in title_lines {
+        output.push(format!("{}{}", pad, line));
+    }
+    output.push(String::new());
+
+    let left_inner = left_width.saturating_sub(2);
+    let decorate_line = |line: &str, selected: bool| -> String {
+        if selected {
+            let trimmed = trim_to_visual_width(line, left_inner.saturating_sub(6));
+            let decorated = format!("<  {}  >", trimmed);
+            let centered = pad_center_visual(&decorated, left_inner);
+            invert_action_word(&centered, &trimmed)
+        } else {
+            pad_center_visual(&trim_to_visual_width(line, left_inner), left_inner)
+        }
+    };
+
+    let col_width = left_inner / 2;
+    let col_widths = [col_width + (left_inner % 2), col_width];
     let cli_text = "WIREVIEW CLI";
     let daemon_text = "WIREVIEW DAEMON";
     let tab_line = format!(
@@ -744,84 +1097,317 @@ fn render_settings_view(ui: &UiState) {
         build_tab_col(cli_text, ui.active_tab == SettingsTab::Cli, col_widths[0]),
         build_tab_col(daemon_text, ui.active_tab == SettingsTab::Daemon, col_widths[1])
     );
-    let tab_row = tab_line;
-    println!("{}│{}│", pad, tab_row);
-    println!("{}", boxed_line(""));
 
+    let mut left_content = Vec::new();
+    left_content.push("".to_string());
+    left_content.push(tab_line);
+    left_content.push("".to_string());
     let items_count = settings_item_count(ui.active_tab);
     for index in 0..items_count {
         let (label, value) = settings_item_label_value(ui, ui.active_tab, index);
         let line = format!("{}: {}", label, value);
         let row = decorate_line(&line, ui.selected_index == index + 1);
-        println!("{}│{}│", pad, row);
-        println!("{}", boxed_line(""));
+        left_content.push(row);
+        left_content.push("".to_string());
     }
-    println!("{}", border_bottom);
-    println!();
+    let left_lines = build_box_lines(left_width, left_content, false);
 
-    let actions = "ENTER Edit   A Apply & Restart   B Back   H Help   Q Quit";
-    let actions_centered = pad_center_visual(&trim_to_visual_width(actions, inner_width), inner_width);
+    let mut right_lines = Vec::new();
+    if show_right {
+        if let Some(hint_lines) = settings_hint_lines(ui) {
+            let mut hint_content = Vec::new();
+            hint_content.push("".to_string());
+            let mut first = true;
+            for hint in hint_lines {
+                let wrapped = wrap_hint_lines(&hint, right_width.saturating_sub(2));
+                if !first {
+                    hint_content.push("".to_string());
+                }
+                first = false;
+                for line in wrapped {
+                    let centered = pad_center_visual(&line, right_width.saturating_sub(6));
+                    hint_content.push(format!("  {}  ", centered));
+                }
+            }
+            hint_content.push("".to_string());
+            right_lines = build_box_lines(right_width, hint_content, false);
+        }
+
+        let (cli_changes, daemon_changes) = collect_unsaved_changes(ui);
+        if !cli_changes.is_empty() || !daemon_changes.is_empty() {
+            let mut changes_content = Vec::new();
+            changes_content.push("".to_string());
+            if !cli_changes.is_empty() {
+                changes_content.push("  UNSAVED CHANGES (CLI)".to_string());
+                for change in cli_changes {
+                    for line in wrap_change_lines(&change, right_width.saturating_sub(2)) {
+                        changes_content.push(format!("  {}", line));
+                    }
+                }
+                if !daemon_changes.is_empty() {
+                    changes_content.push("".to_string());
+                }
+            }
+            if !daemon_changes.is_empty() {
+                changes_content.push("  UNSAVED CHANGES (DAEMON)".to_string());
+                for change in daemon_changes {
+                    for line in wrap_change_lines(&change, right_width.saturating_sub(2)) {
+                        changes_content.push(format!("  {}", line));
+                    }
+                }
+            }
+            changes_content.push("".to_string());
+            let changes_lines = build_box_lines(right_width, changes_content, false);
+            if right_lines.is_empty() {
+                right_lines = changes_lines;
+            } else {
+                right_lines.push(" ".repeat(right_width));
+                right_lines.extend(changes_lines);
+            }
+        }
+    }
+
+    render_side_by_side(left_lines, right_lines, &mut output);
+    output.push(String::new());
+
+    let actions = "ENTER/A Apply & Restart   ESC/B Back   H Help   Q Quit";
+    let actions_inner = left_width.saturating_sub(2);
+    let actions_centered = pad_center_visual(&trim_to_visual_width(actions, actions_inner), actions_inner);
     let actions_centered = invert_action_word(&actions_centered, "ENTER");
+    let actions_centered = invert_action_word(&actions_centered, "ESC");
     let actions_centered = invert_action_letters(&actions_centered, &['A', 'B', 'H', 'Q']);
-    println!("{}", border_top);
-    println!("{}", boxed_line(""));
-    println!("{}│{}│", pad, actions_centered);
-    println!("{}", boxed_line(""));
-    println!("{}", border_bottom);
+    let action_lines = build_box_lines(left_width, vec!["".to_string(), actions_centered, "".to_string()], false);
 
-    if let Some(status) = ui.status_text() {
-        let status_text = format!("STATUS: {}", status);
-        println!("{}", border_top);
-        println!("{}", boxed_line(&status_text));
-        println!("{}", border_bottom);
-    }
+    let status_lines = if show_right {
+        if let Some(status) = ui.status_text() {
+            let status_text = format!("  STATUS: {}  ", status);
+            build_box_lines(right_width, vec!["".to_string(), status_text, "".to_string()], false)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    render_side_by_side(action_lines, status_lines, &mut output);
+
+    output.join("\n")
 }
 
-fn render_help_view(runtime_dir: &str, ui: &UiState) {
-    clear_screen();
-    println!("WIREVIEW HELP");
-    println!();
-    println!("CLI Version: {}", VERSION);
-    if let Some(status) = read_daemon_status(runtime_dir) {
-        println!("Daemon Version: {}", status.version);
-        println!("Daemon Start: {}", status.start_time_local);
-        println!("Daemon Start TS: {}", status.start_timestamp);
-        println!("Daemon Uptime: {} ({}s)", status.uptime_human, status.uptime_seconds);
-        println!(
-            "Update Interval: {}s",
-            format_number(status.config.update_interval_s, status.config.decimal_places)
-        );
-    } else {
-        println!("Daemon Version: unknown");
-        println!("Daemon Start: unknown");
-        println!("Daemon Start TS: unknown");
-        println!("Daemon Uptime: unknown");
+fn render_help_view_string(runtime_dir: &str, term_width: usize) -> String {
+    let target_width = 80usize;
+    let box_width = if term_width >= target_width { target_width } else { term_width };
+    if box_width < 4 {
+        return "HELP".to_string();
     }
-    println!();
-    println!("Q Quit  S Settings  H Help");
-    if let Some(status) = ui.status_text() {
-        println!("STATUS: {}", status);
+    let inner_width = box_width - 2;
+    let left_pad = term_width.saturating_sub(box_width) / 2;
+    let pad = " ".repeat(left_pad);
+    let border_top = format!("{}┌{}┐", pad, "─".repeat(inner_width));
+    let border_bottom = format!("{}└{}┘", pad, "─".repeat(inner_width));
+    let boxed_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_right_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+    let boxed_center_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_center_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+
+    let mut output = Vec::new();
+    output.push(border_top.clone());
+    output.push(boxed_line(""));
+    output.push(boxed_center_line("HELP"));
+    output.push(boxed_line(""));
+    output.push(border_bottom.clone());
+    output.push(String::new());
+
+    let (daemon_version, daemon_start, daemon_start_ts, daemon_uptime, daemon_interval) = if let Some(status) = read_daemon_status(runtime_dir) {
+        (
+            status.version,
+            status.start_time_local,
+            status.start_timestamp.to_string(),
+            format!("{} ({}s)", status.uptime_human, status.uptime_seconds),
+            format!(
+                "{}s",
+                format_number(status.config.update_interval_s, status.config.decimal_places)
+            ),
+        )
     } else {
-        println!("STATUS:");
+        (
+            "unknown".to_string(),
+            "unknown".to_string(),
+            "unknown".to_string(),
+            "unknown".to_string(),
+            "unknown".to_string(),
+        )
+    };
+
+    let info_lines = [
+        format!("CLI Version: {}", VERSION),
+        format!("Daemon Version: {}", daemon_version),
+        format!("Daemon Start: {}", daemon_start),
+        format!("Daemon Start TS: {}", daemon_start_ts),
+        format!("Daemon Uptime: {}", daemon_uptime),
+        format!("Update Interval: {}", daemon_interval),
+    ];
+    let info_pad = "     ";
+
+    output.push(border_top.clone());
+    output.push(boxed_line(""));
+    for line in info_lines {
+        let padded_line = format!("{}{}", info_pad, line);
+        output.push(boxed_line(&padded_line));
+        output.push(boxed_line(""));
     }
+    output.push(border_bottom.clone());
+    output.push(String::new());
+
+    let actions = "ESC/B Back   S Settings   Q Quit";
+    let actions_centered = pad_center_visual(&trim_to_visual_width(actions, inner_width), inner_width);
+    let actions_centered = invert_action_word(&actions_centered, "ESC");
+    let actions_centered = invert_action_letters(&actions_centered, &['B', 'S', 'Q']);
+    output.push(border_top);
+    output.push(boxed_line(""));
+    output.push(format!("{}│{}│", pad, actions_centered));
+    output.push(boxed_line(""));
+    output.push(border_bottom);
+
+    output.join("\n")
 }
 
-fn render_confirm_exit() {
-    let term_width = get_terminal_width();
-    clear_screen();
-    println!("WIREVIEW");
-    println!();
-    if term_width < 4 {
-        println!("EXIT WIREVIEW?  [Y] Yes  [N] No");
-        return;
+fn render_confirm_exit_string(ui: &UiState, term_width: usize) -> String {
+    let target_width = 80usize;
+    let box_width = if term_width >= target_width { target_width } else { term_width };
+    if box_width < 4 {
+        return "EXIT WIREVIEW?  [Y] Yes  [N] No".to_string();
     }
-    let inner_width = term_width - 2;
-    let message = "EXIT WIREVIEW?  [Y] Yes  [N] No";
-    let trimmed = trim_to_visual_width(message, inner_width);
-    let padded = pad_center_visual(&trimmed, inner_width);
-    println!("┌{}┐", "─".repeat(inner_width));
-    println!("│{}│", padded);
-    println!("└{}┘", "─".repeat(inner_width));
+    let inner_width = box_width - 2;
+    let left_pad = term_width.saturating_sub(box_width) / 2;
+    let pad = " ".repeat(left_pad);
+    let border_top = format!("{}┌{}┐", pad, "─".repeat(inner_width));
+    let border_bottom = format!("{}└{}┘", pad, "─".repeat(inner_width));
+    let boxed_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_right_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+    let boxed_center_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_center_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+    let boxed_raw_line = |content: &str| -> String {
+        format!("{}│{}│", pad, content)
+    };
+
+    let mut output = Vec::new();
+    output.push(border_top.clone());
+    output.push(boxed_line(""));
+    output.push(boxed_center_line("EXIT WIREVIEW?"));
+    output.push(boxed_line(""));
+    output.push(border_bottom.clone());
+    output.push(String::new());
+
+    let yes_plain = "[Y] Yes";
+    let no_plain = "[ESC/N] No";
+    let choice_plain = format!("{}        {}", yes_plain, no_plain);
+    let centered_plain = pad_center_visual(&choice_plain, inner_width);
+    let mut choice_line = centered_plain;
+    if ui.confirm_choice == ConfirmChoice::Yes {
+        choice_line = invert_action_word(&choice_line, yes_plain);
+    } else {
+        choice_line = invert_action_word(&choice_line, no_plain);
+    }
+
+    output.push(border_top.clone());
+    output.push(boxed_line(""));
+    output.push(boxed_line(""));
+    output.push(boxed_line(""));
+    output.push(boxed_raw_line(&choice_line));
+    output.push(boxed_line(""));
+    output.push(boxed_line(""));
+    output.push(border_bottom);
+
+    output.join("\n")
+}
+
+fn render_confirm_changes_string(ui: &UiState, term_width: usize) -> String {
+    let target_width = 80usize;
+    let box_width = if term_width >= target_width { target_width } else { term_width };
+    if box_width < 4 {
+        return "UNSAVED CHANGES".to_string();
+    }
+    let inner_width = box_width - 2;
+    let left_pad = term_width.saturating_sub(box_width) / 2;
+    let pad = " ".repeat(left_pad);
+    let border_top = format!("{}┌{}┐", pad, "─".repeat(inner_width));
+    let border_bottom = format!("{}└{}┘", pad, "─".repeat(inner_width));
+    let boxed_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_right_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+    let boxed_center_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_center_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+
+    let mut output = Vec::new();
+    output.push(border_top.clone());
+    output.push(boxed_line(""));
+    output.push(boxed_center_line("UNSAVED CHANGES"));
+    output.push(boxed_line(""));
+    output.push(border_bottom.clone());
+    output.push(String::new());
+
+    let (cli_changes, daemon_changes) = collect_unsaved_changes(ui);
+    output.push(border_top.clone());
+    output.push(boxed_line(""));
+    if !cli_changes.is_empty() {
+        output.push(boxed_line("  CLI"));
+        for change in cli_changes {
+            for line in wrap_change_lines(&change, inner_width) {
+                let padded = format!("  {}", line);
+                output.push(boxed_line(&padded));
+            }
+        }
+        if !daemon_changes.is_empty() {
+            output.push(boxed_line(""));
+        }
+    }
+    if !daemon_changes.is_empty() {
+        output.push(boxed_line("  DAEMON"));
+        for change in daemon_changes {
+            for line in wrap_change_lines(&change, inner_width) {
+                let padded = format!("  {}", line);
+                output.push(boxed_line(&padded));
+            }
+        }
+    }
+    output.push(boxed_line(""));
+    output.push(border_bottom.clone());
+    output.push(String::new());
+
+    let apply = "Apply";
+    let discard = "Discard";
+    let choice_plain = format!("{}     {}", apply, discard);
+    let centered_plain = pad_center_visual(&choice_plain, inner_width);
+    let choice_line = match ui.confirm_changes_choice {
+        ChangesChoice::Apply => invert_action_word(&centered_plain, apply),
+        ChangesChoice::Discard => invert_action_word(&centered_plain, discard),
+    };
+
+    output.push(border_top);
+    output.push(boxed_line(""));
+    output.push(format!("{}│{}│", pad, choice_line));
+    output.push(boxed_line(""));
+    output.push(border_bottom);
+
+    output.join("\n")
 }
 
 fn invert_action_letter(text: &str, letter: char) -> String {
@@ -860,6 +1446,182 @@ fn invert_action_word(text: &str, word: &str) -> String {
     }
 }
 
+fn settings_hint_lines(ui: &UiState) -> Option<Vec<String>> {
+    let on_tab_row = ui.selected_index == 0;
+    if on_tab_row {
+        return match ui.active_tab {
+            SettingsTab::Cli => Some(vec!["CLI settings control refresh and alarm thresholds.".to_string()]),
+            SettingsTab::Daemon => Some(vec!["Daemon settings control sampling and output format.".to_string()]),
+        };
+    }
+
+    let item_index = ui.selected_index.saturating_sub(1);
+    let base_hint = match ui.active_tab {
+        SettingsTab::Cli => match item_index {
+            0 => Some("Live UI refresh interval (seconds).".to_string()),
+            1 => Some("Max current scale for bars/history.".to_string()),
+            2 => Some("Power threshold for alarms (W).".to_string()),
+            3 => Some("Threshold for max-min current delta.".to_string()),
+            4 => Some("Temperature threshold for alarms.".to_string()),
+            5 => Some("Bell interval while any alarm is active.".to_string()),
+            _ => None,
+        },
+        SettingsTab::Daemon => match item_index {
+            0 => Some("Daemon sampling interval (seconds).".to_string()),
+            1 => Some("Output temperature unit (C/F).".to_string()),
+            2 => Some("Precision for formatted values.".to_string()),
+            3 => Some("Device path or auto-detect.".to_string()),
+            4 => Some("Journal log verbosity.".to_string()),
+            _ => None,
+        },
+    };
+
+    let field = active_setting_field(ui.active_tab, item_index)?;
+    let mut lines = Vec::new();
+    let base_text = base_hint.unwrap_or_default();
+
+    match field {
+        SettingField::CliRefreshInterval => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 0.250-3.000s".to_string());
+            lines.push("Step: 0.250s".to_string());
+        }
+        SettingField::CliPerPinCurrentMax => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 2-20A".to_string());
+            lines.push("Step: 1A".to_string());
+        }
+        SettingField::CliAlarmPower => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 100-1000W".to_string());
+            lines.push("Step: 10W".to_string());
+        }
+        SettingField::CliAlarmCurrentDiff => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 0.1-5.0A".to_string());
+            lines.push("Step: 0.1A".to_string());
+        }
+        SettingField::CliAlarmTemperature => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 40-100".to_string());
+            lines.push("Step: 1".to_string());
+        }
+        SettingField::CliAlarmBeepInterval => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 0.250-5.000s".to_string());
+            lines.push("Step: 0.250s".to_string());
+        }
+        SettingField::DaemonUpdateInterval => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 0.250-3.000s".to_string());
+            lines.push("Step: 0.250s".to_string());
+        }
+        SettingField::DaemonTemperatureUnit => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Options: C/F".to_string());
+            lines.push("Step: toggle".to_string());
+        }
+        SettingField::DaemonDecimalPlaces => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Range: 0-3".to_string());
+            lines.push("Step: 1".to_string());
+        }
+        SettingField::DaemonDevice => {
+            lines.push("Read-only. Change in config file.".to_string());
+        }
+        SettingField::DaemonLogLevel => {
+            lines.push("Use Left/Right to change value.".to_string());
+            lines.push(base_text);
+            lines.push("Options: error/warn/info/debug/trace".to_string());
+            lines.push("Step: next/prev".to_string());
+        }
+    }
+
+    Some(lines)
+}
+fn wrap_hint_lines(text: &str, inner_width: usize) -> Vec<String> {
+    let content_width = inner_width.saturating_sub(4);
+    if content_width == 0 {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", current, word)
+        };
+        if visual_width(&candidate) <= content_width {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                lines.push(current.clone());
+            }
+            if visual_width(word) > content_width {
+                let trimmed = trim_to_visual_width(word, content_width);
+                lines.push(trimmed);
+                current.clear();
+            } else {
+                current = word.to_string();
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn wrap_change_lines(text: &str, inner_width: usize) -> Vec<String> {
+    let content_width = inner_width.saturating_sub(4);
+    if content_width == 0 {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", current, word)
+        };
+        if visual_width(&candidate) <= content_width {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                lines.push(pad_right_visual(&current, content_width));
+            }
+            if visual_width(word) > content_width {
+                let trimmed = trim_to_visual_width(word, content_width);
+                lines.push(pad_right_visual(&trimmed, content_width));
+                current.clear();
+            } else {
+                current = word.to_string();
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(pad_right_visual(&current, content_width));
+    }
+    if lines.is_empty() {
+        lines.push(pad_right_visual("", content_width));
+    }
+    lines
+}
+
 fn render_bottom_controls(term_width: usize, status: Option<String>) -> Vec<String> {
     if term_width < 4 {
         return Vec::new();
@@ -888,7 +1650,8 @@ fn render_bottom_controls(term_width: usize, status: Option<String>) -> Vec<Stri
 
     if let Some(status_text) = status {
         let trimmed = trim_to_visual_width(&format!("STATUS: {}", status_text), inner_width);
-        let padded = pad_right_visual(&trimmed, inner_width);
+        let padded = pad_center_visual(&trimmed, inner_width);
+        lines.push(String::new());
         lines.push(format!("┌{}┐", "─".repeat(inner_width)));
         lines.push(format!("│{}│", padded));
         lines.push(format!("└{}┘", "─".repeat(inner_width)));
@@ -898,58 +1661,8 @@ fn render_bottom_controls(term_width: usize, status: Option<String>) -> Vec<Stri
 }
 
 // ============================================================================
-// Display - one-time mode (no arguments)
-// ============================================================================
-
-fn print_once(runtime_dir: &str, decimal_places: u8) {
-    let data = match read_sensor_data(runtime_dir) {
-        Some(d) => d,
-        None => {
-            eprintln!("Error: Daemon not running. Directory {} not found.", runtime_dir);
-            eprintln!("Start the daemon with: sudo systemctl start wireview-daemon");
-            std::process::exit(1);
-        }
-    };
-
-    println!("WireView Pro II");
-    println!("======================");
-    println!();
-    println!("Temperatures:");
-    println!("  T-In:  {:>6.prec$} {}", data.temp_in, data.temp_unit, prec = decimal_places as usize);
-    println!("  T-Out: {:>6.prec$} {}", data.temp_out, data.temp_unit, prec = decimal_places as usize);
-    println!("  TS1:   {:>6.prec$} {}", data.temp_ts1, data.temp_unit, prec = decimal_places as usize);
-    println!("  TS2:   {:>6.prec$} {}", data.temp_ts2, data.temp_unit, prec = decimal_places as usize);
-    println!();
-    println!("Per-Pin Data:");
-    for (i, pin) in data.pins.iter().enumerate() {
-        println!(
-            "  Pin {}: {:>5.prec$} A, {:>6.prec$} V, {:>6.prec$} W",
-            i + 1,
-            pin.current,
-            pin.voltage,
-            pin.power,
-            prec = decimal_places as usize
-        );
-    }
-    println!();
-    println!("Totals:");
-    println!("  Power:   {:>6.prec$} W", data.total_power, prec = decimal_places as usize);
-    println!("  Current: {:>6.prec$} A", data.total_current, prec = decimal_places as usize);
-    println!("  Voltage: {:>6.prec$} V", data.total_voltage, prec = decimal_places as usize);
-}
-
-// ============================================================================
 // Display - live mode with graphs and alarms
 // ============================================================================
-
-fn clear_screen() {
-    print!("\x1B[H\x1B[2J\x1B[3J");
-    io::stdout().flush().ok();
-}
-
-fn get_terminal_width() -> usize {
-    term_size::dimensions().map(|(w, _)| w).unwrap_or(120)
-}
 
 /// Draw current bars (with dots and without dots)
 fn draw_current_bars(current: f64, max_amps: f64, width: usize) -> (String, String) {
@@ -1006,46 +1719,69 @@ fn draw_history_2rows(history: &[f64], width: usize, max_val: f64) -> (String, S
 }
 
 fn live_mode(
-    config: &CliConfig,
+    config: &mut CliConfig,
     runtime_dir: &str,
     decimal_places: u8,
     daemon_update_interval: f64,
 ) {
-    let _term = match TerminalState::enable_raw() {
-        Ok(state) => state,
+    let mut stdout = io::stdout();
+    if enable_raw_mode().is_err() {
+        eprintln!("Failed to enable terminal raw mode");
+        return;
+    }
+    if execute!(stdout, EnterAlternateScreen).is_err() {
+        let _ = disable_raw_mode();
+        eprintln!("Failed to enter alternate screen");
+        return;
+    }
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = match Terminal::new(backend) {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("Failed to enable terminal raw mode: {}", e);
+            let _ = disable_raw_mode();
+            eprintln!("Failed to init terminal: {}", e);
             return;
         }
     };
 
     let (cli_settings, daemon_settings) = load_settings_for_ui(runtime_dir);
     let mut ui = UiState::new(daemon_settings);
-    ui.cli_settings = cli_settings;
+    ui.cli_settings = cli_settings.clone();
+    ui.cli_settings_applied = cli_settings;
+    ui.daemon_settings_applied = ui.daemon_settings.clone();
 
     // History for graphs: 6 pins + 1 total
     let mut history: Vec<Vec<f64>> = vec![Vec::new(); 7];
-    let max_history_points = (HISTORY_SECONDS as f64 / config.interval) as usize;
-    
+    let mut max_history_points = (HISTORY_SECONDS as f64 / config.interval) as usize;
+
     // Total max is 6x per-pin max
-    let total_current_max = config.per_pin_current_max * 6.0;
+    let mut total_current_max = config.per_pin_current_max * 6.0;
+    let mut last_interval = config.interval;
+    let mut last_per_pin_current_max = config.per_pin_current_max;
+    let mut daemon_update_interval = daemon_update_interval;
+    let mut live_decimal_places = decimal_places;
     let cli_start = Instant::now();
     let mut last_energy_tick: Option<Instant> = None;
     let mut session_energy_wh = 0.0;
     let mut exit_requested = false;
+    let mut last_alarm_beep: Option<Instant> = None;
 
+    let run_result: Result<(), String> = (|| {
     loop {
-        while let Some(key) = read_key() {
+        while let Some(key) = read_key_event(Duration::from_millis(0)).unwrap_or(None) {
             match ui.view {
                 View::Live => match key {
                     Key::Char('q') | Key::Char('Q') | Key::Escape => {
                         ui.exit_return_view = ui.view;
+                        ui.confirm_choice = ConfirmChoice::No;
                         ui.view = View::ConfirmExit;
                     }
                     Key::Char('s') | Key::Char('S') => {
                         let (cli_settings, daemon_settings) = load_settings_for_ui(runtime_dir);
-                        ui.cli_settings = cli_settings;
-                        ui.daemon_settings = daemon_settings;
+                        ui.cli_settings = cli_settings.clone();
+                        ui.cli_settings_applied = cli_settings;
+                        ui.daemon_settings = daemon_settings.clone();
+                        ui.daemon_settings_applied = daemon_settings;
                         ui.active_tab = SettingsTab::Cli;
                         ui.selected_index = 0;
                         ui.view = View::Settings;
@@ -1058,10 +1794,23 @@ fn live_mode(
                 },
                 View::Settings => match key {
                     Key::Char('q') | Key::Char('Q') => {
-                        ui.exit_return_view = ui.view;
-                        ui.view = View::ConfirmExit;
+                        if has_unsaved_changes(&ui) {
+                            ui.confirm_changes_choice = ChangesChoice::Discard;
+                            ui.view = View::ConfirmChanges;
+                        } else {
+                            ui.exit_return_view = ui.view;
+                            ui.confirm_choice = ConfirmChoice::No;
+                            ui.view = View::ConfirmExit;
+                        }
                     }
-                    Key::Char('b') | Key::Char('B') | Key::Escape => ui.view = View::Live,
+                    Key::Char('b') | Key::Char('B') | Key::Escape => {
+                        if has_unsaved_changes(&ui) {
+                            ui.confirm_changes_choice = ChangesChoice::Discard;
+                            ui.view = View::ConfirmChanges;
+                        } else {
+                            ui.view = View::Live;
+                        }
+                    }
                     Key::Char('h') | Key::Char('H') => {
                         ui.previous_view = ui.view;
                         ui.view = View::Help;
@@ -1076,6 +1825,8 @@ fn live_mode(
                             if ui.selected_index > max_index {
                                 ui.selected_index = max_index;
                             }
+                        } else if let Some(field) = active_setting_field(ui.active_tab, ui.selected_index - 1) {
+                            let _ = apply_setting_delta(&mut ui, field, 1);
                         }
                     }
                     Key::Char('j') | Key::Down => {
@@ -1099,13 +1850,24 @@ fn live_mode(
                             if ui.selected_index > max_index {
                                 ui.selected_index = max_index;
                             }
+                        } else if let Some(field) = active_setting_field(ui.active_tab, ui.selected_index - 1) {
+                            let _ = apply_setting_delta(&mut ui, field, -1);
                         }
                     }
-                    Key::Enter => {
-                        ui.set_status("Editing is disabled in preview".to_string());
-                    }
-                    Key::Char('a') | Key::Char('A') => {
-                        ui.set_status("Apply is disabled in preview".to_string());
+                    Key::Enter | Key::Char('a') | Key::Char('A') => {
+                        match apply_all_changes(&mut ui, config, runtime_dir, &mut daemon_update_interval) {
+                            Ok(report) => {
+                                if !report.applied {
+                                    ui.set_status("No changes to apply".to_string());
+                                } else if report.daemon_restarted {
+                                    ui.set_status("Restarting daemon...".to_string());
+                                    live_decimal_places = ui.daemon_settings.decimal_places;
+                                } else {
+                                    ui.set_status("Applied changes".to_string());
+                                }
+                            }
+                            Err(err) => ui.set_status(err),
+                        }
                     }
                     _ => {}
                 },
@@ -1113,8 +1875,19 @@ fn live_mode(
                     Key::Char('h') | Key::Char('H') | Key::Escape | Key::Char('b') | Key::Char('B') => {
                         ui.view = ui.previous_view;
                     }
+                    Key::Char('s') | Key::Char('S') => {
+                        let (cli_settings, daemon_settings) = load_settings_for_ui(runtime_dir);
+                        ui.cli_settings = cli_settings.clone();
+                        ui.cli_settings_applied = cli_settings;
+                        ui.daemon_settings = daemon_settings.clone();
+                        ui.daemon_settings_applied = daemon_settings;
+                        ui.active_tab = SettingsTab::Cli;
+                        ui.selected_index = 0;
+                        ui.view = View::Settings;
+                    }
                     Key::Char('q') | Key::Char('Q') => {
                         ui.exit_return_view = ui.view;
+                        ui.confirm_choice = ConfirmChoice::No;
                         ui.view = View::ConfirmExit;
                     }
                     _ => {}
@@ -1122,6 +1895,49 @@ fn live_mode(
                 View::ConfirmExit => match key {
                     Key::Char('y') | Key::Char('Y') => exit_requested = true,
                     Key::Char('n') | Key::Char('N') | Key::Escape => ui.view = ui.exit_return_view,
+                    Key::Left | Key::Right | Key::Tab => {
+                        ui.confirm_choice = match ui.confirm_choice {
+                            ConfirmChoice::Yes => ConfirmChoice::No,
+                            ConfirmChoice::No => ConfirmChoice::Yes,
+                        };
+                    }
+                    Key::Enter => {
+                        match ui.confirm_choice {
+                            ConfirmChoice::Yes => exit_requested = true,
+                            ConfirmChoice::No => ui.view = ui.exit_return_view,
+                        }
+                    }
+                    _ => {}
+                },
+                View::ConfirmChanges => match key {
+                    Key::Left | Key::Right | Key::Tab => {
+                        ui.confirm_changes_choice = match ui.confirm_changes_choice {
+                            ChangesChoice::Apply => ChangesChoice::Discard,
+                            ChangesChoice::Discard => ChangesChoice::Apply,
+                        };
+                    }
+                    Key::Enter => match ui.confirm_changes_choice {
+                        ChangesChoice::Apply => {
+                            match apply_all_changes(&mut ui, config, runtime_dir, &mut daemon_update_interval) {
+                                Ok(report) => {
+                                    if !report.applied {
+                                        ui.set_status("No changes to apply".to_string());
+                                    } else if report.daemon_restarted {
+                                        ui.set_status("Restarting daemon...".to_string());
+                                        live_decimal_places = ui.daemon_settings.decimal_places;
+                                    } else {
+                                        ui.set_status("Applied changes".to_string());
+                                    }
+                                }
+                                Err(err) => ui.set_status(err),
+                            }
+                            ui.view = View::Live;
+                        }
+                        ChangesChoice::Discard => {
+                            discard_changes(&mut ui);
+                            ui.view = View::Live;
+                        }
+                    },
                     _ => {}
                 },
             }
@@ -1131,34 +1947,53 @@ fn live_mode(
             break;
         }
 
-        if matches!(ui.view, View::Settings) {
-            render_settings_view(&ui);
+        let term_width = terminal.size().map(|r| r.width as usize).unwrap_or(120);
+        if !matches!(ui.view, View::Live) {
+            let frame_string = match ui.view {
+                View::Settings => render_settings_view_string(&ui, term_width),
+                View::Help => render_help_view_string(runtime_dir, term_width),
+                View::ConfirmChanges => render_confirm_changes_string(&ui, term_width),
+                View::ConfirmExit => render_confirm_exit_string(&ui, term_width),
+                View::Live => String::new(),
+            };
+            let text = frame_string.clone().into_text().unwrap_or_else(|_| Text::from(frame_string));
+            let _ = terminal.draw(|f| {
+                let area = f.area();
+                f.render_widget(Paragraph::new(text), area);
+            });
             thread::sleep(Duration::from_millis(100));
             continue;
         }
 
-        if matches!(ui.view, View::Help) {
-            render_help_view(runtime_dir, &ui);
-            thread::sleep(Duration::from_millis(100));
-            continue;
+        if (config.interval - last_interval).abs() > 1e-9 {
+            max_history_points = (HISTORY_SECONDS as f64 / config.interval) as usize;
+            for series in &mut history {
+                if series.len() > max_history_points {
+                    let excess = series.len() - max_history_points;
+                    series.drain(0..excess);
+                }
+            }
+            last_interval = config.interval;
         }
 
-        if matches!(ui.view, View::ConfirmExit) {
-            render_confirm_exit();
-            thread::sleep(Duration::from_millis(100));
-            continue;
+        if (config.per_pin_current_max - last_per_pin_current_max).abs() > 1e-9 {
+            for series in &mut history {
+                series.clear();
+            }
+            total_current_max = config.per_pin_current_max * 6.0;
+            last_per_pin_current_max = config.per_pin_current_max;
         }
 
-        clear_screen();
-        let emit = |line: String| {
-            println!("{}", line);
+        let mut frame_output = String::new();
+        let mut emit = |line: String| {
+            frame_output.push_str(&line);
+            frame_output.push('\n');
         };
         
         let data = match read_sensor_data(runtime_dir) {
             Some(d) => d,
             None => {
-                eprintln!("Error: Daemon not running. Waiting...");
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(200));
                 continue;
             }
         };
@@ -1189,8 +2024,6 @@ fn live_mode(
         let current_diff = max_current - min_current;
         let min_pin = currents.iter().position(|&c| (c - min_current).abs() < 0.001).unwrap_or(0) + 1;
         let max_pin = currents.iter().position(|&c| (c - max_current).abs() < 0.001).unwrap_or(0) + 1;
-
-        let term_width = get_terminal_width();
 
         let stats_min_col = 22;
         let stats_min_total = stats_min_col * 4;
@@ -1231,11 +2064,11 @@ fn live_mode(
 
         let cli_interval_text = format!(
             "CLI refresh: {}s",
-            format_number(config.interval, decimal_places)
+            format_number(config.interval, live_decimal_places)
         );
         let daemon_interval_text = format!(
             "DAEMON refresh: {}s",
-            format_number(daemon_update_interval, decimal_places)
+            format_number(daemon_update_interval, live_decimal_places)
         );
         let uptime = now.duration_since(cli_start);
         let uptime_text = format!(
@@ -1244,7 +2077,7 @@ fn live_mode(
             (uptime.as_secs() % 3600) / 60,
             uptime.as_secs() % 60
         );
-        let session_energy_text = format!("POWER used: {}", format_energy(session_energy_wh, decimal_places));
+        let session_energy_text = format!("POWER used: {}", format_energy(session_energy_wh, live_decimal_places));
 
         emit(format!(
             "┌{}┬{}┬{}┬{}┐",
@@ -1320,7 +2153,7 @@ fn live_mode(
         // Pin data (6 pins)
         for (i, pin) in data.pins.iter().enumerate() {
             let (bar, bar_fill) = draw_current_bars(pin.current, config.per_pin_current_max, bar_width);
-            let current_value = format_value(pin.current, "A", decimal_places);
+            let current_value = format_value(pin.current, "A", live_decimal_places);
             let current_mid = render_current_cell(
                 &bar,
                 Some(&current_value),
@@ -1331,8 +2164,8 @@ fn live_mode(
             let (hist_top, hist_mid) = draw_history_2rows(&history[i], history_width, config.per_pin_current_max);
             
             let pin_cell = format!("{:^width$}", i + 1, width = col_pin);
-            let power_cell = pad_cell_right(&format_value(pin.power, "W", decimal_places), col_power);
-            let voltage_cell = pad_cell_right(&format_value(pin.voltage, "V", decimal_places), col_voltage);
+            let power_cell = pad_cell_right(&format_value(pin.power, "W", live_decimal_places), col_power);
+            let voltage_cell = pad_cell_right(&format_value(pin.voltage, "V", live_decimal_places), col_voltage);
             let empty_pin = " ".repeat(col_pin);
             let empty_power = " ".repeat(col_power);
             let empty_voltage = " ".repeat(col_voltage);
@@ -1369,7 +2202,7 @@ fn live_mode(
 
         // Total row (uses 6x scale)
         let (total_bar, total_bar_fill) = draw_current_bars(data.total_current, total_current_max, bar_width);
-        let total_current_value = format_value(data.total_current, "A", decimal_places);
+        let total_current_value = format_value(data.total_current, "A", live_decimal_places);
         let total_current_mid = render_current_cell(
             &total_bar,
             Some(&total_current_value),
@@ -1380,8 +2213,8 @@ fn live_mode(
         let (tot_top, tot_mid) = draw_history_2rows(&history[6], history_width, total_current_max);
         
         let total_pin_cell = format!("{:^width$}", "TOT", width = col_pin);
-            let total_power_cell = pad_cell_right(&format_value(data.total_power, "W", decimal_places), col_power);
-            let total_voltage_cell = pad_cell_right(&format_value(data.total_voltage, "V", decimal_places), col_voltage);
+            let total_power_cell = pad_cell_right(&format_value(data.total_power, "W", live_decimal_places), col_power);
+            let total_voltage_cell = pad_cell_right(&format_value(data.total_voltage, "V", live_decimal_places), col_voltage);
         let empty_pin = " ".repeat(col_pin);
         let empty_power = " ".repeat(col_power);
         let empty_voltage = " ".repeat(col_voltage);
@@ -1440,6 +2273,20 @@ fn live_mode(
 
         let power_alarm_triggered = data.total_power >= config.alarm_power;
         let diff_alarm_triggered = current_diff >= config.alarm_current_diff;
+        let any_alarm_triggered = temp_alarm_triggered || power_alarm_triggered || diff_alarm_triggered;
+
+        if any_alarm_triggered {
+            let interval = config.alarm_beep_interval.max(1.0);
+            let should_beep = last_alarm_beep
+                .map(|t| t.elapsed().as_secs_f64() >= interval)
+                .unwrap_or(true);
+            if should_beep {
+                let _ = execute!(terminal.backend_mut(), crossterm::style::Print("\x07"));
+                last_alarm_beep = Some(Instant::now());
+            }
+        } else {
+            last_alarm_beep = None;
+        }
 
         let invert = |text: String, active: bool| -> String {
             if active {
@@ -1518,16 +2365,16 @@ fn live_mode(
 
         let temp_label_left_width = visual_width("T-Out:").max(visual_width("T-In:"));
         let temp_label_right_width = visual_width("TS2:").max(visual_width("TS1:"));
-        let temp_in_value = format_value(data.temp_in, &data.temp_unit, decimal_places);
-        let temp_out_value = format_value(data.temp_out, &data.temp_unit, decimal_places);
-        let temp_ts1_value = format_value(data.temp_ts1, &data.temp_unit, decimal_places);
-        let temp_ts2_value = format_value(data.temp_ts2, &data.temp_unit, decimal_places);
-        let temp_limit_value = format_value(temp_alarm_value, &data.temp_unit, decimal_places);
-        let max_temp_value_str = format_value(max_temp_value, &data.temp_unit, decimal_places);
-        let power_threshold_value = format_value(config.alarm_power, "W", decimal_places);
-        let diff_threshold_value = format_value(config.alarm_current_diff, "A", decimal_places);
-        let power_current_value = format_value(data.total_power, "W", decimal_places);
-        let diff_current_value = format_value(current_diff, "A", decimal_places);
+        let temp_in_value = format_value(data.temp_in, &data.temp_unit, live_decimal_places);
+        let temp_out_value = format_value(data.temp_out, &data.temp_unit, live_decimal_places);
+        let temp_ts1_value = format_value(data.temp_ts1, &data.temp_unit, live_decimal_places);
+        let temp_ts2_value = format_value(data.temp_ts2, &data.temp_unit, live_decimal_places);
+        let temp_limit_value = format_value(temp_alarm_value, &data.temp_unit, live_decimal_places);
+        let max_temp_value_str = format_value(max_temp_value, &data.temp_unit, live_decimal_places);
+        let power_threshold_value = format_value(config.alarm_power, "W", live_decimal_places);
+        let diff_threshold_value = format_value(config.alarm_current_diff, "A", live_decimal_places);
+        let power_current_value = format_value(data.total_power, "W", live_decimal_places);
+        let diff_current_value = format_value(current_diff, "A", live_decimal_places);
 
         let header_temp = "Temperatures:";
         let header_power = "Power Limit";
@@ -1572,10 +2419,6 @@ fn live_mode(
                 temp_inner,
                 3,
             );
-            let temp_alarm_line_1 = label_value_line("Sensor:", max_temp_sensor, temp_alarm_inner);
-            let power_line_1 = label_value_line("Threshold:", &power_threshold_value, power_inner);
-            let diff_line_1 = label_value_line("Threshold:", &diff_threshold_value, diff_inner);
-
             let temp_line_2 = sensor_pair_line(
                 &temp_label_left_out,
                 &temp_out_value,
@@ -1584,6 +2427,10 @@ fn live_mode(
                 temp_inner,
                 3,
             );
+            let temp_alarm_line_1 = label_value_line("Sensor:", max_temp_sensor, temp_alarm_inner);
+            let power_line_1 = label_value_line("Threshold:", &power_threshold_value, power_inner);
+            let diff_line_1 = label_value_line("Threshold:", &diff_threshold_value, diff_inner);
+
             let temp_alarm_line_2 = label_value_line("MAX Temperature:", &max_temp_value_str, temp_alarm_inner);
             let power_line_2 = label_value_line("Current:", &power_current_value, power_inner);
             let diff_line_2 = label_value_line("Current:", &diff_current_value, diff_inner);
@@ -1890,12 +2737,26 @@ fn live_mode(
             }
         }
 
+        emit(String::new());
         for line in render_bottom_controls(term_width, ui.status_text()) {
             emit(line);
         }
 
+        let text = frame_output.clone().into_text().unwrap_or_else(|_| Text::from(frame_output));
+        let _ = terminal.draw(|f| {
+            let area = f.area();
+            f.render_widget(Paragraph::new(text), area);
+        });
+
         thread::sleep(Duration::from_secs_f64(config.interval));
     }
+    Ok(())
+    })();
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    let _ = run_result;
 }
 
 // ============================================================================
@@ -1908,16 +2769,13 @@ fn print_help() {
     println!("Usage: wireview [OPTIONS]");
     println!();
     println!("Options:");
-    println!("  --live, -l             Live monitoring mode");
     println!("  -n, --interval <SEC>   Set refresh interval in seconds (saves to config)");
-    println!("  --control <FILE>       Send control command JSON and exit");
     println!("  --help, -h             Show this help message");
     println!("  --version, -v          Show version");
     println!();
     println!("Examples:");
-    println!("  wireview              Show current values once");
-    println!("  wireview --live       Live mode with interval from config");
-    println!("  wireview --live -n 1  Live mode with 1 second interval");
+    println!("  wireview              Live mode with interval from config");
+    println!("  wireview -n 1          Live mode with 1 second interval");
     println!();
     println!("Config file: ~/.config/wireview-monitor/config.conf");
 }
@@ -1926,16 +2784,14 @@ fn print_version() {
     println!("wireview {}", VERSION);
 }
 
-fn parse_args() -> (bool, Option<f64>, Option<String>) {
+fn parse_args() -> (Option<f64>, Option<String>) {
     let args: Vec<String> = std::env::args().collect();
-    let mut live = false;
     let mut interval: Option<f64> = None;
     let mut control_path: Option<String> = None;
     
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--live" | "-l" => live = true,
             "-n" | "--interval" => {
                 if i + 1 < args.len() {
                     interval = args[i + 1].parse().ok();
@@ -1965,7 +2821,7 @@ fn parse_args() -> (bool, Option<f64>, Option<String>) {
         i += 1;
     }
 
-    (live, interval, control_path)
+    (interval, control_path)
 }
 
 // ============================================================================
@@ -1973,7 +2829,7 @@ fn parse_args() -> (bool, Option<f64>, Option<String>) {
 // ============================================================================
 
 fn main() {
-    let (is_live, interval_arg, control_path) = parse_args();
+    let (interval_arg, control_path) = parse_args();
 
     if let Some(control_path) = control_path {
         if let Err(err) = run_control_mode(&control_path) {
@@ -1985,21 +2841,17 @@ fn main() {
 
     let daemon_config = DaemonSettings::load();
 
-    if is_live {
-        let mut config = CliConfig::load();
-        
-        if let Some(interval) = interval_arg {
-            config.interval = interval;
-            config.save();
-        }
-        
-        live_mode(
-            &config,
-            &daemon_config.runtime_dir,
-            daemon_config.decimal_places,
-            daemon_config.update_interval,
-        );
-    } else {
-        print_once(&daemon_config.runtime_dir, daemon_config.decimal_places);
+    let mut config = CliConfig::load();
+
+    if let Some(interval) = interval_arg {
+        config.interval = interval;
+        config.save();
     }
+
+    live_mode(
+        &mut config,
+        &daemon_config.runtime_dir,
+        daemon_config.decimal_places,
+        daemon_config.update_interval,
+    );
 }
