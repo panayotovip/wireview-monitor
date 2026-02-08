@@ -2,10 +2,12 @@
 // Copyright (c) 2026 Ivan Panayotov <panayotovip@duck.com>
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::os::unix::net::UnixStream;
+use libc;
 
 use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -15,7 +17,6 @@ const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
 const DEFAULT_DECIMAL_PLACES: u8 = 1;
 const VERSION: &str = "0.2.0";
 const HISTORY_SECONDS: u64 = 120;
-const DEFAULT_DUMP_FRAMES: usize = 5;
 
 // ============================================================================
 // Configuration - reads/writes ~/.config/wireview-monitor/config.conf
@@ -39,18 +40,26 @@ struct CliConfig {
     alarm_temperature: f64,
 }
 
-#[derive(Debug, Deserialize)]
-struct DaemonConfig {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DaemonSettings {
+    #[serde(default = "default_update_interval_s")]
+    update_interval: f64,
+
+    #[serde(default = "default_temperature_unit")]
+    temperature_unit: String,
+
     #[serde(default = "default_decimal_places")]
     decimal_places: u8,
 
     #[serde(default = "default_runtime_dir")]
     runtime_dir: String,
 
-    #[serde(default = "default_update_interval_ms")]
-    update_interval: u64,
-}
+    #[serde(default = "default_device")]
+    device: String,
 
+    #[serde(default = "default_log_level")]
+    log_level: String,
+}
 fn default_interval() -> f64 { 2.0 }
 fn default_per_pin_current_max() -> f64 { 10.0 }
 fn default_alarm_power() -> f64 { 660.0 }
@@ -58,7 +67,10 @@ fn default_alarm_current_diff() -> f64 { 4.0 }
 fn default_alarm_temperature() -> f64 { 60.0 }
 fn default_decimal_places() -> u8 { DEFAULT_DECIMAL_PLACES }
 fn default_runtime_dir() -> String { DEFAULT_RUNTIME_DIR.to_string() }
-fn default_update_interval_ms() -> u64 { 500 }
+fn default_update_interval_s() -> f64 { 0.5 }
+fn default_temperature_unit() -> String { "C".to_string() }
+fn default_device() -> String { "auto".to_string() }
+fn default_log_level() -> String { "error".to_string() }
 
 impl Default for CliConfig {
     fn default() -> Self {
@@ -120,7 +132,7 @@ impl CliConfig {
     }
 }
 
-impl DaemonConfig {
+impl DaemonSettings {
     fn load() -> Self {
         match fs::read_to_string(DAEMON_CONFIG_PATH) {
             Ok(contents) => toml::from_str(&contents).unwrap_or_else(|_| Self::default()),
@@ -129,12 +141,15 @@ impl DaemonConfig {
     }
 }
 
-impl Default for DaemonConfig {
+impl Default for DaemonSettings {
     fn default() -> Self {
-        DaemonConfig {
+        DaemonSettings {
+            update_interval: default_update_interval_s(),
+            temperature_unit: default_temperature_unit(),
             decimal_places: default_decimal_places(),
             runtime_dir: default_runtime_dir(),
-            update_interval: default_update_interval_ms(),
+            device: default_device(),
+            log_level: default_log_level(),
         }
     }
 }
@@ -299,6 +314,38 @@ struct Snapshot {
     total: SnapshotTotal,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ControlMessage {
+    action: String,
+    payload: Option<DaemonSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ControlResponse {
+    ok: bool,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonStatusConfig {
+    update_interval_s: f64,
+    temperature_unit: String,
+    decimal_places: u8,
+    runtime_dir: String,
+    device: String,
+    log_level: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonStatus {
+    version: String,
+    start_timestamp: u64,
+    start_time_local: String,
+    uptime_seconds: u64,
+    uptime_human: String,
+    config: DaemonStatusConfig,
+}
+
 struct PinData {
     current: f64,
     voltage: f64,
@@ -355,6 +402,477 @@ fn read_sensor_data(runtime_dir: &str) -> Option<SensorData> {
         total_current: snapshot.total.current,
         total_voltage: snapshot.total.voltage,
     })
+}
+
+// ============================================================================
+// Terminal input and UI helpers
+// ============================================================================
+
+struct TerminalState {
+    orig_termios: libc::termios,
+    orig_flags: i32,
+}
+
+impl TerminalState {
+    fn enable_raw() -> io::Result<Self> {
+        let fd = libc::STDIN_FILENO;
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let orig_termios = unsafe { termios.assume_init() };
+        let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if orig_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let state = TerminalState { orig_termios, orig_flags };
+        state.apply_raw()?;
+        Ok(state)
+    }
+
+    fn apply_raw(&self) -> io::Result<()> {
+        let fd = libc::STDIN_FILENO;
+        let mut raw = self.orig_termios;
+        raw.c_lflag &= !(libc::ECHO | libc::ICANON);
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, self.orig_flags | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn apply_cooked(&self) -> io::Result<()> {
+        let fd = libc::STDIN_FILENO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &self.orig_termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, self.orig_flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TerminalState {
+    fn drop(&mut self) {
+        let _ = self.apply_cooked();
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+enum Key {
+    Char(char),
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+}
+
+fn read_key() -> Option<Key> {
+    let mut buf = [0u8; 3];
+    match io::stdin().read(&mut buf) {
+        Ok(0) => None,
+        Ok(n) => {
+            if buf[0] == b'\n' || buf[0] == b'\r' {
+                return Some(Key::Enter);
+            }
+            if buf[0] == 0x1b {
+                if n >= 3 && buf[1] == b'[' {
+                    return match buf[2] {
+                        b'A' => Some(Key::Up),
+                        b'B' => Some(Key::Down),
+                        b'C' => Some(Key::Right),
+                        b'D' => Some(Key::Left),
+                        _ => Some(Key::Escape),
+                    };
+                }
+                return Some(Key::Escape);
+            }
+            if let Some(ch) = char::from_u32(buf[0] as u32) {
+                return Some(Key::Char(ch));
+            }
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+        Err(_) => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Live,
+    Settings,
+    Help,
+    ConfirmExit,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SettingsTab {
+    Cli,
+    Daemon,
+}
+
+struct UiState {
+    view: View,
+    previous_view: View,
+    exit_return_view: View,
+    active_tab: SettingsTab,
+    cli_settings: CliConfig,
+    daemon_settings: DaemonSettings,
+    selected_index: usize,
+    status_message: Option<String>,
+    status_since: Option<Instant>,
+}
+
+impl UiState {
+    fn new(settings: DaemonSettings) -> Self {
+        UiState {
+            view: View::Live,
+            previous_view: View::Live,
+            exit_return_view: View::Live,
+            active_tab: SettingsTab::Cli,
+            cli_settings: CliConfig::load(),
+            daemon_settings: settings,
+            selected_index: 0,
+            status_message: None,
+            status_since: None,
+        }
+    }
+
+    fn set_status(&mut self, message: String) {
+        self.status_message = Some(message);
+        self.status_since = Some(Instant::now());
+    }
+
+    fn status_text(&self) -> Option<String> {
+        if let (Some(msg), Some(since)) = (&self.status_message, &self.status_since) {
+            if since.elapsed().as_secs() < 4 {
+                return Some(msg.clone());
+            }
+        }
+        None
+    }
+}
+
+fn settings_item_count(tab: SettingsTab) -> usize {
+    match tab {
+        SettingsTab::Cli => 5,
+        SettingsTab::Daemon => 5,
+    }
+}
+
+fn settings_item_label_value(ui: &UiState, tab: SettingsTab, index: usize) -> (String, String) {
+    match tab {
+        SettingsTab::Cli => match index {
+            0 => ("Refresh interval (sec)".to_string(), format!("{:.1}", ui.cli_settings.interval)),
+            1 => ("Per-pin current max (A)".to_string(), format!("{:.2}", ui.cli_settings.per_pin_current_max)),
+            2 => ("Alarm power (W)".to_string(), format!("{:.2}", ui.cli_settings.alarm_power)),
+            3 => ("Alarm current diff (A)".to_string(), format!("{:.2}", ui.cli_settings.alarm_current_diff)),
+            4 => ("Alarm temperature".to_string(), format!("{:.2}", ui.cli_settings.alarm_temperature)),
+            _ => (String::new(), String::new()),
+        },
+        SettingsTab::Daemon => match index {
+            0 => ("Update interval (s)".to_string(), format!("{:.3}", ui.daemon_settings.update_interval)),
+            1 => ("Temperature unit".to_string(), ui.daemon_settings.temperature_unit.clone()),
+            2 => ("Decimal places".to_string(), ui.daemon_settings.decimal_places.to_string()),
+            3 => ("Device".to_string(), ui.daemon_settings.device.clone()),
+            4 => ("Log level".to_string(), ui.daemon_settings.log_level.clone()),
+            _ => (String::new(), String::new()),
+        },
+    }
+}
+
+fn read_daemon_status(runtime_dir: &str) -> Option<DaemonStatus> {
+    let path = format!("{}/daemon.json", runtime_dir);
+    let contents = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+fn daemon_settings_from_status(status: &DaemonStatus) -> DaemonSettings {
+    DaemonSettings {
+        update_interval: status.config.update_interval_s,
+        temperature_unit: status.config.temperature_unit.clone(),
+        decimal_places: status.config.decimal_places,
+        runtime_dir: status.config.runtime_dir.clone(),
+        device: status.config.device.clone(),
+        log_level: status.config.log_level.clone(),
+    }
+}
+
+fn load_settings_for_ui(runtime_dir: &str) -> (CliConfig, DaemonSettings) {
+    let cli_settings = CliConfig::load();
+    let daemon_settings = if let Some(status) = read_daemon_status(runtime_dir) {
+        daemon_settings_from_status(&status)
+    } else {
+        DaemonSettings::load()
+    };
+    (cli_settings, daemon_settings)
+}
+
+fn send_control_message(runtime_dir: &str, message: &ControlMessage) -> Result<ControlResponse, String> {
+    let socket_path = format!("{}/control.sock", runtime_dir);
+    let mut stream = UnixStream::connect(&socket_path)
+        .map_err(|e| format!("Failed to connect control socket: {}", e))?;
+    let payload = serde_json::to_string(message)
+        .map_err(|e| format!("Failed to serialize control message: {}", e))?;
+    stream.write_all(payload.as_bytes())
+        .map_err(|e| format!("Failed to write control message: {}", e))?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+
+    let mut response_buf = String::new();
+    stream.read_to_string(&mut response_buf)
+        .map_err(|e| format!("Failed to read control response: {}", e))?;
+    let response: ControlResponse = serde_json::from_str(&response_buf)
+        .map_err(|e| format!("Invalid control response: {}", e))?;
+    Ok(response)
+}
+
+fn run_control_mode(control_path: &str) -> Result<(), String> {
+    let contents = fs::read_to_string(control_path)
+        .map_err(|e| format!("Failed to read control file: {}", e))?;
+    let message: ControlMessage = serde_json::from_str(&contents)
+        .map_err(|e| format!("Invalid control file: {}", e))?;
+    let runtime_dir = DaemonSettings::load().runtime_dir;
+    let response = send_control_message(&runtime_dir, &message)?;
+    if response.ok {
+        println!("{}", response.message);
+        Ok(())
+    } else {
+        Err(response.message)
+    }
+}
+
+
+fn render_settings_view(ui: &UiState) {
+    let term_width = get_terminal_width();
+    let target_width = 80usize;
+    let box_width = if term_width >= target_width { target_width } else { term_width };
+    if box_width < 4 {
+        return;
+    }
+    let inner_width = box_width - 2;
+    let left_pad = term_width.saturating_sub(box_width) / 2;
+    let pad = " ".repeat(left_pad);
+    let border_top = format!("{}┌{}┐", pad, "─".repeat(inner_width));
+    let border_bottom = format!("{}└{}┘", pad, "─".repeat(inner_width));
+    let boxed_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_right_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+    let boxed_center_line = |content: &str| -> String {
+        let trimmed = trim_to_visual_width(content, inner_width);
+        let padded = pad_center_visual(&trimmed, inner_width);
+        format!("{}│{}│", pad, padded)
+    };
+    let build_tab_col = |text: &str, active: bool, col_width: usize| -> String {
+        let mut base = pad_center_visual(text, col_width);
+        if let Some(pos) = base.find(text) {
+            if active {
+                let len = text.len();
+                let mut chars: Vec<char> = base.chars().collect();
+                if pos >= 2 && pos + len + 1 < col_width {
+                    chars[pos - 2] = '[';
+                    chars[pos - 1] = ' ';
+                    chars[pos + len] = ' ';
+                    chars[pos + len + 1] = ']';
+                } else if pos >= 1 && pos + len < col_width {
+                    chars[pos - 1] = '[';
+                    chars[pos + len] = ']';
+                }
+                base = chars.into_iter().collect();
+            }
+            if active {
+                return invert_action_word(&base, text);
+            }
+        }
+        base
+    };
+
+    clear_screen();
+    println!("{}", border_top);
+    println!("{}", boxed_line(""));
+    println!("{}", boxed_center_line("SETTINGS"));
+    println!("{}", boxed_line(""));
+    println!("{}", border_bottom);
+    println!();
+    println!("{}", border_top);
+    println!("{}", boxed_line(""));
+    let decorate_line = |line: &str, selected: bool| -> String {
+        if selected {
+            let trimmed = trim_to_visual_width(line, inner_width.saturating_sub(6));
+            let decorated = format!("<  {}  >", trimmed);
+            let centered = pad_center_visual(&decorated, inner_width);
+            invert_action_word(&centered, &trimmed)
+        } else {
+            pad_center_visual(&trim_to_visual_width(line, inner_width), inner_width)
+        }
+    };
+
+    let col_width = inner_width / 2;
+    let col_widths = [col_width + (inner_width % 2), col_width];
+    let cli_text = "WIREVIEW CLI";
+    let daemon_text = "WIREVIEW DAEMON";
+    let tab_line = format!(
+        "{}{}",
+        build_tab_col(cli_text, ui.active_tab == SettingsTab::Cli, col_widths[0]),
+        build_tab_col(daemon_text, ui.active_tab == SettingsTab::Daemon, col_widths[1])
+    );
+    let tab_row = tab_line;
+    println!("{}│{}│", pad, tab_row);
+    println!("{}", boxed_line(""));
+
+    let items_count = settings_item_count(ui.active_tab);
+    for index in 0..items_count {
+        let (label, value) = settings_item_label_value(ui, ui.active_tab, index);
+        let line = format!("{}: {}", label, value);
+        let row = decorate_line(&line, ui.selected_index == index + 1);
+        println!("{}│{}│", pad, row);
+        println!("{}", boxed_line(""));
+    }
+    println!("{}", border_bottom);
+    println!();
+
+    let actions = "ENTER Edit   A Apply & Restart   B Back   H Help   Q Quit";
+    let actions_centered = pad_center_visual(&trim_to_visual_width(actions, inner_width), inner_width);
+    let actions_centered = invert_action_word(&actions_centered, "ENTER");
+    let actions_centered = invert_action_letters(&actions_centered, &['A', 'B', 'H', 'Q']);
+    println!("{}", border_top);
+    println!("{}", boxed_line(""));
+    println!("{}│{}│", pad, actions_centered);
+    println!("{}", boxed_line(""));
+    println!("{}", border_bottom);
+
+    if let Some(status) = ui.status_text() {
+        let status_text = format!("STATUS: {}", status);
+        println!("{}", border_top);
+        println!("{}", boxed_line(&status_text));
+        println!("{}", border_bottom);
+    }
+}
+
+fn render_help_view(runtime_dir: &str, ui: &UiState) {
+    clear_screen();
+    println!("WIREVIEW HELP");
+    println!();
+    println!("CLI Version: {}", VERSION);
+    if let Some(status) = read_daemon_status(runtime_dir) {
+        println!("Daemon Version: {}", status.version);
+        println!("Daemon Start: {}", status.start_time_local);
+        println!("Daemon Start TS: {}", status.start_timestamp);
+        println!("Daemon Uptime: {} ({}s)", status.uptime_human, status.uptime_seconds);
+        println!("Update Interval: {:.3}s", status.config.update_interval_s);
+    } else {
+        println!("Daemon Version: unknown");
+        println!("Daemon Start: unknown");
+        println!("Daemon Start TS: unknown");
+        println!("Daemon Uptime: unknown");
+    }
+    println!();
+    println!("Q Quit  S Settings  H Help");
+    if let Some(status) = ui.status_text() {
+        println!("STATUS: {}", status);
+    } else {
+        println!("STATUS:");
+    }
+}
+
+fn render_confirm_exit() {
+    let term_width = get_terminal_width();
+    clear_screen();
+    println!("WIREVIEW");
+    println!();
+    if term_width < 4 {
+        println!("EXIT WIREVIEW?  [Y] Yes  [N] No");
+        return;
+    }
+    let inner_width = term_width - 2;
+    let message = "EXIT WIREVIEW?  [Y] Yes  [N] No";
+    let trimmed = trim_to_visual_width(message, inner_width);
+    let padded = pad_center_visual(&trimmed, inner_width);
+    println!("┌{}┐", "─".repeat(inner_width));
+    println!("│{}│", padded);
+    println!("└{}┘", "─".repeat(inner_width));
+}
+
+fn invert_action_letter(text: &str, letter: char) -> String {
+    if let Some(pos) = text.find(letter) {
+        let mut result = String::new();
+        result.push_str(&text[..pos]);
+        result.push_str("\x1b[7m");
+        result.push(letter);
+        result.push_str("\x1b[0m");
+        result.push_str(&text[pos + letter.len_utf8()..]);
+        result
+    } else {
+        text.to_string()
+    }
+}
+
+fn invert_action_letters(text: &str, letters: &[char]) -> String {
+    let mut result = text.to_string();
+    for &letter in letters {
+        result = invert_action_letter(&result, letter);
+    }
+    result
+}
+
+fn invert_action_word(text: &str, word: &str) -> String {
+    if let Some(pos) = text.find(word) {
+        let mut result = String::new();
+        result.push_str(&text[..pos]);
+        result.push_str("\x1b[7m");
+        result.push_str(word);
+        result.push_str("\x1b[0m");
+        result.push_str(&text[pos + word.len()..]);
+        result
+    } else {
+        text.to_string()
+    }
+}
+
+fn render_bottom_controls(term_width: usize, status: Option<String>) -> Vec<String> {
+    if term_width < 4 {
+        return Vec::new();
+    }
+    let inner_width = term_width - 2;
+    let col_width = inner_width / 3;
+    let remainder = inner_width % 3;
+    let col_widths = [
+        col_width + if remainder > 0 { 1 } else { 0 },
+        col_width + if remainder > 1 { 1 } else { 0 },
+        col_width,
+    ];
+
+    let labels = ["Q Quit", "S Settings", "H Help"];
+    let letters = ['Q', 'S', 'H'];
+    let mut columns: Vec<String> = Vec::new();
+    for i in 0..3 {
+        let padded = pad_center_visual(labels[i], col_widths[i]);
+        columns.push(invert_action_letter(&padded, letters[i]));
+    }
+    let content = columns.join("");
+    let mut lines = Vec::new();
+    lines.push(format!("┌{}┐", "─".repeat(inner_width)));
+    lines.push(format!("│{}│", content));
+    lines.push(format!("└{}┘", "─".repeat(inner_width)));
+
+    if let Some(status_text) = status {
+        let trimmed = trim_to_visual_width(&format!("STATUS: {}", status_text), inner_width);
+        let padded = pad_right_visual(&trimmed, inner_width);
+        lines.push(format!("┌{}┐", "─".repeat(inner_width)));
+        lines.push(format!("│{}│", padded));
+        lines.push(format!("└{}┘", "─".repeat(inner_width)));
+    }
+
+    lines
 }
 
 // ============================================================================
@@ -469,31 +987,149 @@ fn live_mode(
     config: &CliConfig,
     runtime_dir: &str,
     decimal_places: u8,
-    daemon_update_interval: u64,
-    dump_path: Option<String>,
-    dump_frames: usize,
+    daemon_update_interval: f64,
 ) {
+    let _term = match TerminalState::enable_raw() {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("Failed to enable terminal raw mode: {}", e);
+            return;
+        }
+    };
+
+    let (cli_settings, daemon_settings) = load_settings_for_ui(runtime_dir);
+    let mut ui = UiState::new(daemon_settings);
+    ui.cli_settings = cli_settings;
+
     // History for graphs: 6 pins + 1 total
     let mut history: Vec<Vec<f64>> = vec![Vec::new(); 7];
     let max_history_points = (HISTORY_SECONDS as f64 / config.interval) as usize;
     
     // Total max is 6x per-pin max
     let total_current_max = config.per_pin_current_max * 6.0;
-    let mut dump_remaining = dump_frames;
-    let mut dump_output = String::new();
     let cli_start = Instant::now();
     let mut last_energy_tick: Option<Instant> = None;
     let mut session_energy_wh = 0.0;
-    
+    let mut exit_requested = false;
+
     loop {
-        clear_screen();
-        let mut frame_output = String::new();
-        let mut emit = |line: String| {
-            println!("{}", line);
-            if dump_path.is_some() {
-                frame_output.push_str(&line);
-                frame_output.push('\n');
+        while let Some(key) = read_key() {
+            match ui.view {
+                View::Live => match key {
+                    Key::Char('q') | Key::Char('Q') | Key::Escape => {
+                        ui.exit_return_view = ui.view;
+                        ui.view = View::ConfirmExit;
+                    }
+                    Key::Char('s') | Key::Char('S') => {
+                        let (cli_settings, daemon_settings) = load_settings_for_ui(runtime_dir);
+                        ui.cli_settings = cli_settings;
+                        ui.daemon_settings = daemon_settings;
+                        ui.active_tab = SettingsTab::Cli;
+                        ui.selected_index = 0;
+                        ui.view = View::Settings;
+                    }
+                    Key::Char('h') | Key::Char('H') => {
+                        ui.previous_view = ui.view;
+                        ui.view = View::Help;
+                    }
+                    _ => {}
+                },
+                View::Settings => match key {
+                    Key::Char('q') | Key::Char('Q') => {
+                        ui.exit_return_view = ui.view;
+                        ui.view = View::ConfirmExit;
+                    }
+                    Key::Char('b') | Key::Char('B') | Key::Escape => ui.view = View::Live,
+                    Key::Char('h') | Key::Char('H') => {
+                        ui.previous_view = ui.view;
+                        ui.view = View::Help;
+                    }
+                    Key::Right => {
+                        if ui.selected_index == 0 {
+                            ui.active_tab = match ui.active_tab {
+                                SettingsTab::Cli => SettingsTab::Daemon,
+                                SettingsTab::Daemon => SettingsTab::Cli,
+                            };
+                            let max_index = settings_item_count(ui.active_tab);
+                            if ui.selected_index > max_index {
+                                ui.selected_index = max_index;
+                            }
+                        }
+                    }
+                    Key::Char('j') | Key::Down => {
+                        let max_index = settings_item_count(ui.active_tab);
+                        if ui.selected_index < max_index {
+                            ui.selected_index += 1;
+                        }
+                    }
+                    Key::Char('k') | Key::Up => {
+                        if ui.selected_index > 0 {
+                            ui.selected_index -= 1;
+                        }
+                    }
+                    Key::Left => {
+                        if ui.selected_index == 0 {
+                            ui.active_tab = match ui.active_tab {
+                                SettingsTab::Cli => SettingsTab::Daemon,
+                                SettingsTab::Daemon => SettingsTab::Cli,
+                            };
+                            let max_index = settings_item_count(ui.active_tab);
+                            if ui.selected_index > max_index {
+                                ui.selected_index = max_index;
+                            }
+                        }
+                    }
+                    Key::Enter => {
+                        ui.set_status("Editing is disabled in preview".to_string());
+                    }
+                    Key::Char('a') | Key::Char('A') => {
+                        ui.set_status("Apply is disabled in preview".to_string());
+                    }
+                    _ => {}
+                },
+                View::Help => match key {
+                    Key::Char('h') | Key::Char('H') | Key::Escape | Key::Char('b') | Key::Char('B') => {
+                        ui.view = ui.previous_view;
+                    }
+                    Key::Char('q') | Key::Char('Q') => {
+                        ui.exit_return_view = ui.view;
+                        ui.view = View::ConfirmExit;
+                    }
+                    _ => {}
+                },
+                View::ConfirmExit => match key {
+                    Key::Char('y') | Key::Char('Y') => exit_requested = true,
+                    Key::Char('n') | Key::Char('N') | Key::Escape => ui.view = ui.exit_return_view,
+                    _ => {}
+                },
             }
+        }
+
+        if exit_requested {
+            break;
+        }
+
+        if matches!(ui.view, View::Settings) {
+            render_settings_view(&ui);
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        if matches!(ui.view, View::Help) {
+            render_help_view(runtime_dir, &ui);
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        if matches!(ui.view, View::ConfirmExit) {
+            render_confirm_exit();
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+
+        clear_screen();
+        let emit = |line: String| {
+            println!("{}", line);
         };
         
         let data = match read_sensor_data(runtime_dir) {
@@ -572,7 +1208,7 @@ fn live_mode(
         };
 
         let cli_interval_text = format!("WIREVIEW refresh: {:.1}s", config.interval);
-        let daemon_interval_text = format!("WIREVIEW daemon refresh: {}ms", daemon_update_interval);
+        let daemon_interval_text = format!("WIREVIEW daemon refresh: {:.3}s", daemon_update_interval);
         let uptime = now.duration_since(cli_start);
         let uptime_text = format!(
             "WIREVIEW uptime: {:02}:{:02}:{:02}",
@@ -1226,18 +1862,8 @@ fn live_mode(
             }
         }
 
-        if let Some(ref path) = dump_path {
-            dump_output.push_str(&frame_output);
-            dump_output.push('\n');
-            if dump_remaining > 0 {
-                dump_remaining -= 1;
-            }
-            if dump_remaining == 0 {
-                if let Err(e) = fs::write(path, dump_output.as_bytes()) {
-                    eprintln!("Failed to write dump file {}: {}", path, e);
-                }
-                break;
-            }
+        for line in render_bottom_controls(term_width, ui.status_text()) {
+            emit(line);
         }
 
         thread::sleep(Duration::from_secs_f64(config.interval));
@@ -1256,8 +1882,7 @@ fn print_help() {
     println!("Options:");
     println!("  --live, -l             Live monitoring mode");
     println!("  -n, --interval <SEC>   Set refresh interval in seconds (saves to config)");
-    println!("  --dump <FILE>          Save 5 live frames to a file");
-    println!("  --dump-frames <N>      Number of frames to dump (default: 5)");
+    println!("  --control <FILE>       Send control command JSON and exit");
     println!("  --help, -h             Show this help message");
     println!("  --version, -v          Show version");
     println!();
@@ -1273,12 +1898,11 @@ fn print_version() {
     println!("wireview {}", VERSION);
 }
 
-fn parse_args() -> (bool, Option<f64>, Option<String>, usize) {
+fn parse_args() -> (bool, Option<f64>, Option<String>) {
     let args: Vec<String> = std::env::args().collect();
     let mut live = false;
     let mut interval: Option<f64> = None;
-    let mut dump_path: Option<String> = None;
-    let mut dump_frames: usize = DEFAULT_DUMP_FRAMES;
+    let mut control_path: Option<String> = None;
     
     let mut i = 1;
     while i < args.len() {
@@ -1290,15 +1914,9 @@ fn parse_args() -> (bool, Option<f64>, Option<String>, usize) {
                     i += 1;
                 }
             }
-            "--dump" => {
+            "--control" => {
                 if i + 1 < args.len() {
-                    dump_path = Some(args[i + 1].clone());
-                    i += 1;
-                }
-            }
-            "--dump-frames" => {
-                if i + 1 < args.len() {
-                    dump_frames = args[i + 1].parse().unwrap_or(DEFAULT_DUMP_FRAMES);
+                    control_path = Some(args[i + 1].clone());
                     i += 1;
                 }
             }
@@ -1319,7 +1937,7 @@ fn parse_args() -> (bool, Option<f64>, Option<String>, usize) {
         i += 1;
     }
 
-    (live, interval, dump_path, dump_frames)
+    (live, interval, control_path)
 }
 
 // ============================================================================
@@ -1327,8 +1945,17 @@ fn parse_args() -> (bool, Option<f64>, Option<String>, usize) {
 // ============================================================================
 
 fn main() {
-    let (is_live, interval_arg, dump_path, dump_frames) = parse_args();
-    let daemon_config = DaemonConfig::load();
+    let (is_live, interval_arg, control_path) = parse_args();
+
+    if let Some(control_path) = control_path {
+        if let Err(err) = run_control_mode(&control_path) {
+            eprintln!("Control error: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let daemon_config = DaemonSettings::load();
 
     if is_live {
         let mut config = CliConfig::load();
@@ -1343,8 +1970,6 @@ fn main() {
             &daemon_config.runtime_dir,
             daemon_config.decimal_places,
             daemon_config.update_interval,
-            dump_path,
-            dump_frames,
         );
     } else {
         print_once(&daemon_config.runtime_dir, daemon_config.decimal_places);

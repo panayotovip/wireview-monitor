@@ -9,8 +9,8 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"# wireview-monitor daemon configuration file
 # Location: /etc/wireview-monitor/config.conf
 
-# Update interval in milliseconds
-update_interval = 500
+# Update interval in seconds
+update_interval = 0.5
 
 # Temperature unit: "C" or "F"
 temperature_unit = "C"
@@ -37,7 +37,7 @@ log_level = "error"
 
 pub struct Config {
     #[serde(default = "default_update_interval")]
-    pub update_interval: u64,
+    pub update_interval: f64,
 
     #[serde(default = "default_temperature_unit")]
     pub temperature_unit: String,
@@ -56,7 +56,7 @@ pub struct Config {
 
 }
 
-fn default_update_interval() -> u64 { 500 }
+fn default_update_interval() -> f64 { 0.5 }
 fn default_temperature_unit() -> String { "C".to_string() }
 fn default_decimal_places() -> u8 { 2 }
 fn default_runtime_dir() -> String { "/run/wireview-monitor".to_string() }
@@ -79,6 +79,18 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Self {
         Self::load_from(DEFAULT_CONFIG_PATH)
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        Self::save_to(DEFAULT_CONFIG_PATH, self)
+    }
+
+    pub fn save_to<P: AsRef<Path>>(path: P, config: &Config) -> std::io::Result<()> {
+        if let Some(parent) = path.as_ref().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = render_config(config);
+        fs::write(path, content)
     }
 
     pub fn load_from<P: AsRef<Path>>(path: P) -> Self {
@@ -128,4 +140,34 @@ fn create_default_config(path: &Path) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(path, DEFAULT_CONFIG_TEMPLATE)
+}
+
+fn render_config(config: &Config) -> String {
+    format!(
+        "# wireview-monitor daemon configuration file\n\
+# Location: /etc/wireview-monitor/config.conf\n\n\
+# Update interval in seconds\n\
+update_interval = {}\n\n\
+# Temperature unit: \"C\" or \"F\"\n\
+temperature_unit = \"{}\"\n\n\
+# Decimal places for values\n\
+# Examples:\n\
+#   1 = \"32.5 °C\", \"10.3 W\"\n\
+#   2 = \"32.54 °C\", \"10.32 W\"\n\
+#   3 = \"32.536 °C\", \"10.321 W\"\n\
+decimal_places = {}\n\n\
+# Runtime directory path (RAM)\n\
+runtime_dir = \"{}\"\n\n\
+# Device: auto or specific path (e.g., /dev/ttyACM0)\n\
+device = \"{}\"\n\n\
+# Log level for systemd journal: error, warn, info, debug\n\
+log_level = \"{}\"\n\n\
+",
+        config.update_interval,
+        config.temperature_unit,
+        config.decimal_places,
+        config.runtime_dir,
+        config.device,
+        config.log_level
+    )
 }

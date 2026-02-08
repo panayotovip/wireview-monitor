@@ -28,7 +28,7 @@ This project provides a daemon that reads sensor data from the WireView Pro II G
 
 ## Features
 
-- Real-time sensor data (updated every 500ms by default)
+- Real-time sensor data (updated every 0.5s by default)
 - 4 temperature sensors (T-In, T-Out, TS1, TS2)
 - 6-pin power monitoring (voltage, current, power per pin)
 - Total power, current, and voltage readings
@@ -82,8 +82,8 @@ sudo make install
 
 Configuration file: `/etc/wireview-monitor/config.conf`
 ```ini
-# Update interval in milliseconds
-update_interval = 500
+# Update interval in seconds
+update_interval = 0.5
 
 # Temperature unit: C or F
 temperature_unit = C
