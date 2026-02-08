@@ -24,7 +24,7 @@ use crossterm::execute;
 const DAEMON_CONFIG_PATH: &str = "/etc/wireview-monitor/config.conf";
 const DEFAULT_RUNTIME_DIR: &str = "/run/wireview-monitor";
 const DEFAULT_DECIMAL_PLACES: u8 = 1;
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.3.1";
 const HISTORY_SECONDS: u64 = 180;
 
 // ============================================================================
@@ -400,6 +400,8 @@ struct DaemonStatus {
     start_time_local: String,
     uptime_seconds: u64,
     uptime_human: String,
+    #[serde(default)]
+    energy_wh: f64,
     config: DaemonStatusConfig,
 }
 
@@ -1224,7 +1226,7 @@ fn render_help_view_string(runtime_dir: &str, term_width: usize) -> String {
     output.push(border_bottom.clone());
     output.push(String::new());
 
-    let (daemon_version, daemon_start, daemon_start_ts, daemon_uptime, daemon_interval) = if let Some(status) = read_daemon_status(runtime_dir) {
+    let (daemon_version, daemon_start, daemon_start_ts, daemon_uptime, daemon_interval, daemon_energy) = if let Some(status) = read_daemon_status(runtime_dir) {
         (
             status.version,
             status.start_time_local,
@@ -1234,9 +1236,11 @@ fn render_help_view_string(runtime_dir: &str, term_width: usize) -> String {
                 "{}s",
                 format_number(status.config.update_interval_s, status.config.decimal_places)
             ),
+            format_energy(status.energy_wh, status.config.decimal_places),
         )
     } else {
         (
+            "unknown".to_string(),
             "unknown".to_string(),
             "unknown".to_string(),
             "unknown".to_string(),
@@ -1251,7 +1255,8 @@ fn render_help_view_string(runtime_dir: &str, term_width: usize) -> String {
         format!("Daemon Start: {}", daemon_start),
         format!("Daemon Start TS: {}", daemon_start_ts),
         format!("Daemon Uptime: {}", daemon_uptime),
-        format!("Update Interval: {}", daemon_interval),
+        format!("Daemon Power Used: {}", daemon_energy),
+        format!("Daemon Data Interval: {}", daemon_interval),
     ];
     let info_pad = "     ";
 

@@ -27,6 +27,7 @@ struct DaemonStatus {
     start_time_local: String,
     uptime_seconds: u64,
     uptime_human: String,
+    energy_wh: f64,
     config: DaemonStatusConfig,
 }
 
@@ -58,15 +59,15 @@ impl DaemonStatusWriter {
         writer.write_static_files()?;
         writer.write_config_files(config)?;
         writer.write_uptime_files(0)?;
-        writer.write_daemon_json(config, 0)?;
+        writer.write_daemon_json(config, 0, 0.0)?;
 
         Ok(writer)
     }
 
-    pub fn write_status(&self, config: &Config) -> Result<(), String> {
+    pub fn write_status(&self, config: &Config, energy_wh: f64) -> Result<(), String> {
         let uptime_seconds = self.start_instant.elapsed().as_secs();
         self.write_uptime_files(uptime_seconds)?;
-        self.write_daemon_json(config, uptime_seconds)?;
+        self.write_daemon_json(config, uptime_seconds, energy_wh)?;
         Ok(())
     }
 
@@ -103,13 +104,14 @@ impl DaemonStatusWriter {
         Ok(())
     }
 
-    fn write_daemon_json(&self, config: &Config, uptime_seconds: u64) -> Result<(), String> {
+    fn write_daemon_json(&self, config: &Config, uptime_seconds: u64, energy_wh: f64) -> Result<(), String> {
         let status = DaemonStatus {
             version: self.version.clone(),
             start_timestamp: self.start_timestamp,
             start_time_local: self.start_time_local.clone(),
             uptime_seconds,
             uptime_human: format_uptime(uptime_seconds),
+            energy_wh,
             config: DaemonStatusConfig {
                 update_interval_s: config.update_interval,
                 temperature_unit: config.temperature_unit.clone(),

@@ -22,7 +22,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use log::LevelFilter;
 use std::env;
 
@@ -273,6 +273,8 @@ fn main() {
 
     // Главен цикъл - чете сензори и пише във файлове
     let mut restart_requested = false;
+    let mut last_energy_tick: Option<Instant> = None;
+    let mut session_energy_wh = 0.0;
     while running.load(Ordering::Relaxed) {
         while let Ok(cmd) = control_rx.try_recv() {
             match cmd {
@@ -285,6 +287,12 @@ fn main() {
 
         match device.read_sensors() {
             Ok(data) => {
+                let now = Instant::now();
+                if let Some(prev) = last_energy_tick {
+                    let dt = now.duration_since(prev).as_secs_f64();
+                    session_energy_wh += data.total.power * dt / 3600.0;
+                }
+                last_energy_tick = Some(now);
                 if let Err(e) = writer.write(&data) {
                     log::error!("Failed to write sensor data: {}", e);
                 }
@@ -294,7 +302,7 @@ fn main() {
             }
         }
 
-        if let Err(e) = status_writer.write_status(&config) {
+        if let Err(e) = status_writer.write_status(&config, session_energy_wh) {
             log::warn!("Failed to write daemon status: {}", e);
         }
 
