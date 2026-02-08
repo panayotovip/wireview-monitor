@@ -569,17 +569,36 @@ fn settings_item_count(tab: SettingsTab) -> usize {
 }
 
 fn settings_item_label_value(ui: &UiState, tab: SettingsTab, index: usize) -> (String, String) {
+    let precision = ui.daemon_settings.decimal_places;
     match tab {
         SettingsTab::Cli => match index {
-            0 => ("Refresh interval (sec)".to_string(), format!("{:.1}", ui.cli_settings.interval)),
-            1 => ("Per-pin current max (A)".to_string(), format!("{:.2}", ui.cli_settings.per_pin_current_max)),
-            2 => ("Alarm power (W)".to_string(), format!("{:.2}", ui.cli_settings.alarm_power)),
-            3 => ("Alarm current diff (A)".to_string(), format!("{:.2}", ui.cli_settings.alarm_current_diff)),
-            4 => ("Alarm temperature".to_string(), format!("{:.2}", ui.cli_settings.alarm_temperature)),
+            0 => (
+                "Refresh interval".to_string(),
+                format!("{}s", format_number(ui.cli_settings.interval, precision)),
+            ),
+            1 => (
+                "Per-pin current max (A)".to_string(),
+                format_number(ui.cli_settings.per_pin_current_max, precision),
+            ),
+            2 => (
+                "Alarm power (W)".to_string(),
+                format_number(ui.cli_settings.alarm_power, precision),
+            ),
+            3 => (
+                "Alarm current diff (A)".to_string(),
+                format_number(ui.cli_settings.alarm_current_diff, precision),
+            ),
+            4 => (
+                "Alarm temperature".to_string(),
+                format_number(ui.cli_settings.alarm_temperature, precision),
+            ),
             _ => (String::new(), String::new()),
         },
         SettingsTab::Daemon => match index {
-            0 => ("Update interval (s)".to_string(), format!("{:.3}", ui.daemon_settings.update_interval)),
+            0 => (
+                "Update interval".to_string(),
+                format!("{}s", format_number(ui.daemon_settings.update_interval, precision)),
+            ),
             1 => ("Temperature unit".to_string(), ui.daemon_settings.temperature_unit.clone()),
             2 => ("Decimal places".to_string(), ui.daemon_settings.decimal_places.to_string()),
             3 => ("Device".to_string(), ui.daemon_settings.device.clone()),
@@ -768,7 +787,10 @@ fn render_help_view(runtime_dir: &str, ui: &UiState) {
         println!("Daemon Start: {}", status.start_time_local);
         println!("Daemon Start TS: {}", status.start_timestamp);
         println!("Daemon Uptime: {} ({}s)", status.uptime_human, status.uptime_seconds);
-        println!("Update Interval: {:.3}s", status.config.update_interval_s);
+        println!(
+            "Update Interval: {}s",
+            format_number(status.config.update_interval_s, status.config.decimal_places)
+        );
     } else {
         println!("Daemon Version: unknown");
         println!("Daemon Start: unknown");
@@ -1207,8 +1229,14 @@ fn live_mode(
             format!("  {}  ", inner)
         };
 
-        let cli_interval_text = format!("WIREVIEW refresh: {:.1}s", config.interval);
-        let daemon_interval_text = format!("WIREVIEW daemon refresh: {:.3}s", daemon_update_interval);
+        let cli_interval_text = format!(
+            "CLI refresh: {}s",
+            format_number(config.interval, decimal_places)
+        );
+        let daemon_interval_text = format!(
+            "DAEMON refresh: {}s",
+            format_number(daemon_update_interval, decimal_places)
+        );
         let uptime = now.duration_since(cli_start);
         let uptime_text = format!(
             "WIREVIEW uptime: {:02}:{:02}:{:02}",
