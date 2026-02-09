@@ -477,6 +477,7 @@ enum Key {
     Enter,
     Tab,
     Escape,
+    Backspace,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -503,20 +504,7 @@ fn read_key_event(timeout: Duration) -> io::Result<Option<Key>> {
             return Ok(None);
         }
         let mapped = match key.code {
-            KeyCode::Char('q') => Some(Key::Char('q')),
-            KeyCode::Char('Q') => Some(Key::Char('Q')),
-            KeyCode::Char('s') => Some(Key::Char('s')),
-            KeyCode::Char('S') => Some(Key::Char('S')),
-            KeyCode::Char('h') => Some(Key::Char('h')),
-            KeyCode::Char('H') => Some(Key::Char('H')),
-            KeyCode::Char('a') => Some(Key::Char('a')),
-            KeyCode::Char('A') => Some(Key::Char('A')),
-            KeyCode::Char('b') => Some(Key::Char('b')),
-            KeyCode::Char('B') => Some(Key::Char('B')),
-            KeyCode::Char('y') => Some(Key::Char('y')),
-            KeyCode::Char('Y') => Some(Key::Char('Y')),
-            KeyCode::Char('n') => Some(Key::Char('n')),
-            KeyCode::Char('N') => Some(Key::Char('N')),
+            KeyCode::Char(c) => Some(Key::Char(c)),
             KeyCode::Enter => Some(Key::Enter),
             KeyCode::Esc => Some(Key::Escape),
             KeyCode::Tab => Some(Key::Tab),
@@ -524,6 +512,7 @@ fn read_key_event(timeout: Duration) -> io::Result<Option<Key>> {
             KeyCode::Down => Some(Key::Down),
             KeyCode::Left => Some(Key::Left),
             KeyCode::Right => Some(Key::Right),
+            KeyCode::Backspace => Some(Key::Backspace),
             _ => None,
         };
         return Ok(mapped);
@@ -572,6 +561,7 @@ struct UiState {
     confirm_changes_choice: ChangesChoice,
     status_message: Option<String>,
     status_since: Option<Instant>,
+    sudo_prompt: Option<SudoPrompt>,
 }
 
 impl UiState {
@@ -590,6 +580,7 @@ impl UiState {
             confirm_changes_choice: ChangesChoice::Discard,
             status_message: None,
             status_since: None,
+            sudo_prompt: None,
         }
     }
 
@@ -851,10 +842,10 @@ fn apply_all_changes(
     config: &mut CliConfig,
     runtime_dir: &str,
     daemon_update_interval: &mut f64,
-) -> Result<ApplyReport, String> {
+) -> Result<ApplyOutcome, String> {
     let (cli_changes, daemon_changes) = collect_unsaved_changes(ui);
     if cli_changes.is_empty() && daemon_changes.is_empty() {
-        return Ok(ApplyReport { applied: false, daemon_restarted: false });
+        return Ok(ApplyOutcome::Applied(ApplyReport { applied: false, daemon_restarted: false }));
     }
 
     if !cli_changes.is_empty() {
@@ -881,12 +872,14 @@ fn apply_all_changes(
             Err(err) => {
                 if is_permission_denied(&err) {
                     let control_path = write_control_temp(&message)?;
-                    let result = run_sudo_control(&control_path);
-                    let _ = fs::remove_file(&control_path);
-                    result.map_err(|e| e)?;
-                    ui.daemon_settings_applied = ui.daemon_settings.clone();
-                    *daemon_update_interval = ui.daemon_settings.update_interval;
-                    daemon_restarted = true;
+                    let username = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+                    ui.sudo_prompt = Some(SudoPrompt {
+                        username,
+                        input: String::new(),
+                        error: None,
+                        control_path,
+                    });
+                    return Ok(ApplyOutcome::NeedsSudo);
                 } else {
                     return Err(err);
                 }
@@ -894,12 +887,24 @@ fn apply_all_changes(
         }
     }
 
-    Ok(ApplyReport { applied: true, daemon_restarted })
+    Ok(ApplyOutcome::Applied(ApplyReport { applied: true, daemon_restarted }))
 }
 
 struct ApplyReport {
     applied: bool,
     daemon_restarted: bool,
+}
+
+struct SudoPrompt {
+    username: String,
+    input: String,
+    error: Option<String>,
+    control_path: PathBuf,
+}
+
+enum ApplyOutcome {
+    Applied(ApplyReport),
+    NeedsSudo,
 }
 
 fn read_daemon_status(runtime_dir: &str) -> Option<DaemonStatus> {
@@ -958,19 +963,29 @@ fn write_control_temp(message: &ControlMessage) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn run_sudo_control(control_path: &Path) -> Result<(), String> {
+fn run_sudo_control_with_password(control_path: &Path, password: &str) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Failed to locate executable: {}", e))?;
-    let _ = disable_raw_mode();
-    let status = Command::new("sudo")
+    let mut child = Command::new("sudo")
+        .arg("-S")
+        .arg("-p")
+        .arg("")
+        .env("SUDO_PROMPT", "")
         .arg(exe)
         .arg("--control")
         .arg(control_path)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .map_err(|e| format!("Failed to run sudo: {}", e))?;
-    let _ = enable_raw_mode();
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = format!("{}\n", password);
+        stdin.write_all(payload.as_bytes())
+            .map_err(|e| format!("Failed to write sudo password: {}", e))?;
+    }
+    let status = child.wait()
+        .map_err(|e| format!("Failed to wait for sudo: {}", e))?;
     if status.success() {
         Ok(())
     } else {
@@ -1049,6 +1064,25 @@ fn render_settings_view_string(ui: &UiState, term_width: usize) -> String {
             lines.push(format!("│{}│", padded));
         }
         lines.push(format!("└{}┘", "─".repeat(inner)));
+        lines
+    };
+
+    let build_orange_box_lines = |width: usize, content_lines: Vec<String>, center: bool| -> Vec<String> {
+        let inner = width.saturating_sub(2);
+        let mut lines = Vec::new();
+        let orange = "\x1b[38;5;208m";
+        let reset = "\x1b[0m";
+        lines.push(format!("{}╔{}╗{}", orange, "═".repeat(inner), reset));
+        for line in content_lines {
+            let trimmed = trim_to_visual_width(&line, inner);
+            let padded = if center {
+                pad_center_visual(&trimmed, inner)
+            } else {
+                pad_right_visual(&trimmed, inner)
+            };
+            lines.push(format!("{}║{}{}{}║{}", orange, reset, padded, orange, reset));
+        }
+        lines.push(format!("{}╚{}╝{}", orange, "═".repeat(inner), reset));
         lines
     };
 
@@ -1192,6 +1226,31 @@ fn render_settings_view_string(ui: &UiState, term_width: usize) -> String {
     };
 
     render_side_by_side(action_lines, status_lines, &mut output);
+
+    if let Some(prompt) = &ui.sudo_prompt {
+        output.push(String::new());
+        let mut prompt_content = Vec::new();
+        let orange = "\x1b[38;5;208m";
+        let reset = "\x1b[0m";
+        let heading = format!("{}SUDO PASSWORD REQUIRED{}", orange, reset);
+        prompt_content.push("".to_string());
+        prompt_content.push(heading);
+        prompt_content.push(format!("User: {}", prompt.username));
+        prompt_content.push("".to_string());
+        let mask = "*".repeat(prompt.input.len());
+        let password_line = format!("Password: {}", mask);
+        prompt_content.push(password_line);
+        if let Some(error) = &prompt.error {
+            prompt_content.push(format!("\x1b[31m{}\x1b[0m", error));
+        }
+        prompt_content.push("".to_string());
+        prompt_content.push("ENTER Apply   ESC Cancel".to_string());
+        prompt_content.push("".to_string());
+        let prompt_lines = build_orange_box_lines(total, prompt_content, true);
+        for line in prompt_lines {
+            output.push(format!("{}{}", pad, line));
+        }
+    }
 
     output.join("\n")
 }
@@ -1774,6 +1833,50 @@ fn live_mode(
     let run_result: Result<(), String> = (|| {
     loop {
         while let Some(key) = read_key_event(Duration::from_millis(0)).unwrap_or(None) {
+            if ui.sudo_prompt.is_some() {
+                let mut prompt = ui.sudo_prompt.take().unwrap();
+                let mut keep_prompt = true;
+                match key {
+                    Key::Escape => {
+                        let _ = fs::remove_file(&prompt.control_path);
+                        ui.set_status("Sudo cancelled".to_string());
+                        keep_prompt = false;
+                    }
+                    Key::Backspace => {
+                        prompt.input.pop();
+                        prompt.error = None;
+                    }
+                    Key::Enter => {
+                        if prompt.input.is_empty() {
+                            prompt.error = Some("Password required".to_string());
+                        } else {
+                            let result = run_sudo_control_with_password(&prompt.control_path, &prompt.input);
+                            if result.is_ok() {
+                                let _ = fs::remove_file(&prompt.control_path);
+                                ui.daemon_settings_applied = ui.daemon_settings.clone();
+                                daemon_update_interval = ui.daemon_settings.update_interval;
+                                live_decimal_places = ui.daemon_settings.decimal_places;
+                                ui.set_status("Restarting daemon...".to_string());
+                                keep_prompt = false;
+                            } else {
+                                prompt.error = Some("Authentication failed".to_string());
+                                prompt.input.clear();
+                            }
+                        }
+                    }
+                    Key::Char(c) => {
+                        if !c.is_control() {
+                            prompt.input.push(c);
+                            prompt.error = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if keep_prompt {
+                    ui.sudo_prompt = Some(prompt);
+                }
+                continue;
+            }
             match ui.view {
                 View::Live => match key {
                     Key::Char('q') | Key::Char('Q') | Key::Escape => {
@@ -1861,7 +1964,7 @@ fn live_mode(
                     }
                     Key::Enter | Key::Char('a') | Key::Char('A') => {
                         match apply_all_changes(&mut ui, config, runtime_dir, &mut daemon_update_interval) {
-                            Ok(report) => {
+                            Ok(ApplyOutcome::Applied(report)) => {
                                 if !report.applied {
                                     ui.set_status("No changes to apply".to_string());
                                 } else if report.daemon_restarted {
@@ -1871,6 +1974,7 @@ fn live_mode(
                                     ui.set_status("Applied changes".to_string());
                                 }
                             }
+                            Ok(ApplyOutcome::NeedsSudo) => {}
                             Err(err) => ui.set_status(err),
                         }
                     }
@@ -1924,7 +2028,7 @@ fn live_mode(
                     Key::Enter => match ui.confirm_changes_choice {
                         ChangesChoice::Apply => {
                             match apply_all_changes(&mut ui, config, runtime_dir, &mut daemon_update_interval) {
-                                Ok(report) => {
+                                Ok(ApplyOutcome::Applied(report)) => {
                                     if !report.applied {
                                         ui.set_status("No changes to apply".to_string());
                                     } else if report.daemon_restarted {
@@ -1933,10 +2037,16 @@ fn live_mode(
                                     } else {
                                         ui.set_status("Applied changes".to_string());
                                     }
+                                    ui.view = View::Live;
                                 }
-                                Err(err) => ui.set_status(err),
+                                Ok(ApplyOutcome::NeedsSudo) => {
+                                    ui.view = View::Settings;
+                                }
+                                Err(err) => {
+                                    ui.set_status(err);
+                                    ui.view = View::Live;
+                                }
                             }
-                            ui.view = View::Live;
                         }
                         ChangesChoice::Discard => {
                             discard_changes(&mut ui);
