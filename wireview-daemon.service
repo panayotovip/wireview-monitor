@@ -1,0 +1,18 @@
+[Unit]
+Description=WireView Monitor Daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wireview-daemon
+Restart=on-failure
+RestartSec=5
+
+# Security
+NoNewPrivileges=true
+ProtectSystem=strict
+RuntimeDirectory=wireview-monitor
+ReadWritePaths=/run/wireview-monitor /var/log /etc/wireview-monitor
+
+[Install]
+WantedBy=multi-user.target
