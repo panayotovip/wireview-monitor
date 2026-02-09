@@ -71,7 +71,7 @@ sudo pacman -S base-devel pkgconf systemd-libs
 The project uses a Makefile to build and install binaries, systemd service, udev rules, and the default config file.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/wireview-monitor
+git clone https://github.com/panayotovip/wireview-monitor.git
 cd wireview-monitor
 
 # Build (release)
