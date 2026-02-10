@@ -95,7 +95,7 @@ Ivan Panayotov <panayotovip@duck.com>
 
 ## Support the Project
 
-[![GitHub stars](https://img.shields.io/github/stars/panayotov/wireview-monitor?style=social)](https://github.com/panayotov/wireview-monitor)
+[![GitHub stars](https://img.shields.io/github/stars/panayotov/wireview-monitor?style=social)](https://github.com/panayotovip/wireview-monitor)
 
 This project is developed and maintained in my free time. If you find it useful and it helped you in any way, consider supporting its continued development.
 
